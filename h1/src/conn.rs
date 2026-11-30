@@ -13,8 +13,8 @@ use bytes::{Bytes, BytesMut};
 use futures_lite::future::{or, poll_once};
 use http_kit::{Body, BodyError, BodyFrame, PipeOffer};
 use http_kit_io::{
-    BufResult, IntoInner as _, IoBuf as _, ReadOwned, Received, SendFile, SpliceRead, SpliceWrite,
-    Timer, Write,
+    BufResult, IntoInner as _, IoBufExt as _, ReadOwned, Received, SendFile, SpliceRead,
+    SpliceWrite, Timer, Write,
 };
 
 use crate::{

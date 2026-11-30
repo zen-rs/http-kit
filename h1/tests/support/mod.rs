@@ -18,8 +18,8 @@ use std::{
 
 use async_channel::{Receiver, Sender};
 use http_kit_io::{
-    BufResult, IoBuf, IoBufMut, IoVectoredBuf, NoBuf, Read, ReadOwned, Received, SendFile,
-    SpliceRead, SpliceWrite, Timer, Write,
+    BufResult, IoBuf, IoBufExt as _, IoBufMut, IoBufMutExt as _, IoVectoredBuf, NoBuf, Read,
+    ReadOwned, Received, SendFile, SpliceRead, SpliceWrite, Timer, Write,
 };
 
 /// A timer whose deadlines never pass, for tests that run no timeouts.
@@ -182,9 +182,8 @@ impl Read for PipeReader {
             }
         }
         let filled = buf.buf_len();
-        let room = buf.as_uninit();
-        let start = room.as_ptr().addr() + filled;
-        let n = self.pending.len().min(room.len() - filled);
+        let start = buf.buf_mut_ptr().addr() + filled;
+        let n = self.pending.len().min(buf.buf_capacity() - filled);
         self.reads.borrow_mut().push(start..start + n);
         buf.extend_from_slice(&self.pending[..n])
             .expect("the data fits the room the caller gave");

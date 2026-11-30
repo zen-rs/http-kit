@@ -218,7 +218,7 @@ where
     F: FnMut(compio_buf::Slice<B>, Option<NonZeroU16>) -> Fut,
     Fut: Future<Output = BufResult<usize, compio_buf::Slice<B>>>,
 {
-    use compio_buf::IntoInner;
+    use compio_buf::{IntoInner, IoBufExt as _};
 
     let size = usize::from(segment.get());
     let per_call = max_segments.min(MAX_COALESCED_BYTES / size).max(1);

@@ -2,7 +2,7 @@
 
 use std::{borrow::Borrow, fmt, fs::File, future::Future, io, ops::Deref, rc::Rc};
 
-use compio_buf::{BufResult, IntoInner, IoBuf, IoBufMut, IoVectoredBuf};
+use compio_buf::{BufResult, IntoInner, IoBuf, IoBufExt as _, IoBufMut, IoVectoredBuf};
 
 /// Reads into owned buffers.
 pub trait Read {

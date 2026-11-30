@@ -1445,7 +1445,7 @@ fn seeded_read_buf_serves_after_preface_sniff_on_compio() {
             let (mut stream, _) = listener.accept().await.expect("accept");
             let mut prefix = bytes::BytesMut::with_capacity(24);
             while prefix.len() < http_kit_h2::CLIENT_PREFACE.len() {
-                use http_kit_io::{IntoInner as _, IoBuf as _, Read as _};
+                use http_kit_io::{IntoInner as _, IoBufExt as _, Read as _};
                 let len = prefix.len();
                 let rem = http_kit_h2::CLIENT_PREFACE.len() - len;
                 prefix.reserve(rem);

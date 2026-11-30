@@ -82,7 +82,10 @@ pub mod tokio;
 
 use std::{future::Future, io, net::SocketAddr};
 
-pub use compio_buf::{self, BufResult, IntoInner, IoBuf, IoBufMut, IoVectoredBuf, SetLen};
+pub use compio_buf::{
+    self, BufResult, IntoInner, IoBuf, IoBufExt, IoBufMut, IoBufMutExt, IoVectoredBuf, SetLen,
+    SetLenExt,
+};
 
 pub use crate::{
     datagram::{DatagramSocket, RecvMeta},

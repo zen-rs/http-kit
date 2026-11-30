@@ -40,9 +40,10 @@ pub(crate) fn peer_addr(fd: impl AsFd) -> io::Result<SocketAddr> {
 /// A stream records its socket's at creation and compares before each use
 /// of the descriptor's number, so that a number closed and reused behind the
 /// stream's back (zen-rs/http-kit#159) fails at the use instead of moving
-/// bytes to whatever file now holds it. It costs an `fstat` per use, so only
-/// debug builds keep it.
-#[cfg(all(feature = "compio", debug_assertions))]
+/// bytes to whatever file now holds it. Checking per socket use runs in debug
+/// builds only; on Linux a ring's registered resources also record their ring
+/// descriptor's identity once so teardown never unregisters on a reused number.
+#[cfg(all(feature = "compio", any(target_os = "linux", debug_assertions)))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Identity {
     dev: libc::dev_t,
@@ -52,7 +53,7 @@ pub(crate) struct Identity {
     kind: libc::mode_t,
 }
 
-#[cfg(all(feature = "compio", debug_assertions))]
+#[cfg(all(feature = "compio", any(target_os = "linux", debug_assertions)))]
 impl Identity {
     /// The identity of the file `fd` names. A number is all `fstat` needs:
     /// one that names nothing is reported as `EBADF`.
@@ -73,6 +74,7 @@ impl Identity {
     }
 
     /// Panics unless `fd` still names the file `self` identifies.
+    #[cfg(debug_assertions)]
     #[track_caller]
     pub(crate) fn check(self, fd: std::os::fd::RawFd) {
         match Self::of(fd) {
@@ -89,6 +91,7 @@ impl Identity {
         }
     }
 
+    #[cfg(debug_assertions)]
     fn kind_name(self) -> &'static str {
         match self.kind {
             libc::S_IFSOCK => "socket",

@@ -187,7 +187,12 @@ impl<T: Ready> SharedStream for Stream<T> {
     type Buf = crate::NoBuf;
 
     async fn read<B: IoBufMut>(&self, mut buf: B) -> BufResult<usize, B> {
-        let res = self.0.read_io(|sock| sock.recv(buf.as_uninit())).await;
+        // SAFETY: `recv` only writes initialized bytes and `set_len` records the
+        // new initialized prefix below.
+        let res = self
+            .0
+            .read_io(|sock| sock.recv(unsafe { buf.as_uninit() }))
+            .await;
         if let Ok(n) = res {
             // SAFETY: `recv` initialized the first `n` bytes of the buffer.
             unsafe { buf.set_len(n) };
@@ -544,11 +549,15 @@ impl<T: Ready> DatagramSocket for Datagram<T> {
                             size_of::<SockAddrStorage>() as libc::socklen_t,
                         )
                     };
-                    let mut bufs = [MaybeUninitSlice::new(buf.as_uninit())];
+                    // SAFETY: `recvmsg` only writes initialized bytes into the
+                    // payload and control buffers.
+                    let mut bufs = [MaybeUninitSlice::new(unsafe { buf.as_uninit() })];
                     let mut msg = socket2::MsgHdrMut::new()
                         .with_addr(&mut from)
                         .with_buffers(&mut bufs)
-                        .with_control(control.as_uninit());
+                        // SAFETY: `control` starts zero-initialized and the kernel
+                        // only writes initialized ancillary bytes.
+                        .with_control(unsafe { control.as_uninit() });
                     let n = sock.recvmsg(&mut msg, 0)?;
                     let (truncated, control_len) = (msg.flags().is_truncated(), msg.control_len());
                     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -571,10 +580,12 @@ impl<T: Ready> DatagramSocket for Datagram<T> {
             let mut control = crate::sys::control::ControlBuf::new();
             self.inner
                 .read_io(|sock| {
+                    // SAFETY: `WSARecvMsg` only writes initialized bytes into
+                    // the payload and control buffers.
                     let (n, control_len, from) = self.recv_msg.recv(
                         sock.as_socket(),
-                        buf.as_uninit(),
-                        control.as_uninit(),
+                        unsafe { buf.as_uninit() },
+                        unsafe { control.as_uninit() },
                     )?;
                     let received = control.parse(control_len);
                     let segment = received.segment.unwrap_or(n);
@@ -592,7 +603,8 @@ impl<T: Ready> DatagramSocket for Datagram<T> {
         let res = self
             .inner
             .read_io(|sock| {
-                let (n, from) = sock.recv_from(buf.as_uninit())?;
+                // SAFETY: `recv_from` only writes initialized bytes.
+                let (n, from) = sock.recv_from(unsafe { buf.as_uninit() })?;
                 Ok(RecvMeta::single(n, socket_addr(from)?))
             })
             .await;
