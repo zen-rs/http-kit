@@ -23,7 +23,7 @@ use std::{
 use async_channel::Receiver;
 use futures_lite::Stream as _;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
-use http_kit_io::{BufResult, DatagramSocket, IntoInner as _, IoBuf as _, datagram::RecvMeta};
+use http_kit_io::{BufResult, DatagramSocket, IntoInner as _, IoBufExt as _, datagram::RecvMeta};
 
 use crate::{
     body::Command,

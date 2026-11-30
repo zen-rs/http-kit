@@ -11,7 +11,7 @@
 
 use std::{fmt, io, mem, mem::MaybeUninit};
 
-use http_kit_io::{BufResult, IntoInner as _, IoBuf as _, Read, Write};
+use http_kit_io::{BufResult, IntoInner as _, IoBufExt as _, Read, Write};
 use rustls::unbuffered::{
     ConnectionState, EncodeError, EncryptError, InsufficientSizeError, UnbufferedStatus,
     WriteTraffic,

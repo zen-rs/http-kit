@@ -8,7 +8,9 @@
 
 use std::{borrow::Borrow, cell::RefCell, fmt, fs::File, io, mem, rc::Rc};
 
-use http_kit_io::{BufResult, IntoInner as _, IoBuf, IoBufMut, IoVectoredBuf, Read, Write};
+use http_kit_io::{
+    BufResult, IntoInner as _, IoBuf, IoBufExt as _, IoBufMut, IoVectoredBuf, Read, Write,
+};
 
 use crate::{
     engine::{Engine, READ_SIZE, Records},
@@ -81,13 +83,16 @@ impl<W, D: Side> Writer<W, D> {
 
 impl<R: Read, D: Side> Reader<R, D> {
     pub(crate) async fn read<B: IoBufMut>(&mut self, mut buf: B) -> BufResult<usize, B> {
-        if buf.as_uninit().is_empty() {
+        // SAFETY: only the slice length is checked; no byte is written.
+        if unsafe { buf.as_uninit() }.is_empty() {
             return BufResult(Ok(0), buf);
         }
         loop {
             let held = {
                 let mut engine = self.engine.borrow_mut();
-                match engine.read_into(buf.as_uninit()) {
+                // SAFETY: `read_into` only writes initialized plaintext bytes
+                // and `set_read` sets the buffer length to the returned count.
+                match engine.read_into(unsafe { buf.as_uninit() }) {
                     Ok(0) if engine.peer_closed => return set_read(buf, Ok(0)),
                     Ok(0) => {}
                     res => return set_read(buf, res),

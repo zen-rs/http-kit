@@ -1036,44 +1036,73 @@ mod compio {
         });
     }
 
+    /// `RecvRing` defaults, builder methods, and `Compio` round-trip preserve
+    /// the configured receive-ring parameters across `Shared` and `Ring`
+    /// scopes.
+    #[test]
+    fn recv_ring_configuration_round_trips() {
+        use http_kit_io::compio::{Compio, RecvRing};
+        use std::num::{NonZeroU16, NonZeroUsize};
+
+        let default = RecvRing::default();
+        assert_eq!(default.buffers(), RecvRing::DEFAULT_BUFFERS);
+        assert_eq!(default.buffer_len(), RecvRing::DEFAULT_BUFFER_LEN);
+        assert!(default.incremental());
+
+        let custom = RecvRing::new(
+            NonZeroU16::new(32).unwrap(),
+            NonZeroUsize::new(16 * 1024).unwrap(),
+        )
+        .with_incremental(false);
+        assert_eq!(custom.buffers().get(), 32);
+        assert_eq!(custom.buffer_len().get(), 16 * 1024);
+        assert!(!custom.incremental());
+
+        run(async move {
+            let io = Compio::default().with_recv_ring(custom);
+            assert_eq!(io.recv_ring(), custom);
+            let ring_io = io
+                .register_fixed_region()
+                .await
+                .expect("register ring scope");
+            assert_eq!(ring_io.recv_ring(), custom);
+            assert_eq!(ring_io.shared().recv_ring(), custom);
+        });
+    }
+
     /// Both ways a ring can consume its buffers: whole, and incrementally
     /// where the kernel accepts it (Linux 6.12; whole before).
     #[cfg(target_os = "linux")]
     const CONSUMPTIONS: [bool; 2] = [false, true];
 
-    /// A runtime whose provided buffer ring has `buffers` buffers of `len`
-    /// bytes each, registered for incremental consumption if `incremental`.
+    /// Runs `f` with a [`Compio`] whose [`RecvRing`] has `buffers` buffers of
+    /// `len` bytes each, requesting incremental consumption when `incremental`.
     #[cfg(target_os = "linux")]
-    fn run_with_ring<F: Future>(
-        buffers: u16,
-        len: usize,
-        incremental: bool,
-        future: F,
-    ) -> F::Output {
-        let mut proactor = ::compio::driver::ProactorBuilder::new();
-        proactor
-            .buffer_pool_size(std::num::NonZeroU16::new(buffers).expect("a ring has buffers"))
-            .buffer_pool_buffer_len(len);
-        if incremental {
-            proactor.buffer_pool_flag(
-                u16::try_from(io_uring::types::IOU_PBUF_RING_INC).expect("a ring flag"),
-            );
-        }
-        ::compio::runtime::RuntimeBuilder::new()
-            .with_proactor(proactor)
-            .build()
-            .expect("compio runtime")
-            .block_on(future)
+    fn run_with_ring<F, Fut>(buffers: u16, len: usize, incremental: bool, f: F) -> Fut::Output
+    where
+        F: FnOnce(http_kit_io::compio::Compio) -> Fut,
+        Fut: Future,
+    {
+        use http_kit_io::compio::{Compio, RecvRing};
+        use std::num::{NonZeroU16, NonZeroUsize};
+
+        let ring = RecvRing::new(
+            NonZeroU16::new(buffers).expect("a ring has buffers"),
+            NonZeroUsize::new(len).expect("a buffer has bytes"),
+        )
+        .with_incremental(incremental);
+        run(f(Compio::default().with_recv_ring(ring)))
     }
 
-    /// One accepted connection, with the peer on a thread of its own.
+    /// One accepted connection on `io`, with the peer on a thread of its own.
     #[cfg(target_os = "linux")]
-    async fn accept_one(
+    async fn accept_one<R: http_kit_io::compio::Scope>(
+        io: &http_kit_io::compio::Compio<R>,
         peer: impl FnOnce(std::net::TcpStream) + Send + 'static,
     ) -> (http_kit_io::compio::TcpStream, std::thread::JoinHandle<()>) {
-        use http_kit_io::{Listen as _, Listener as _, compio::Compio};
+        use http_kit_io::{Listen as _, Listener as _};
 
-        let listener = Compio::default().bind_tcp(super::loopback()).expect("bind");
+        let listener = io.bind_tcp(super::loopback()).expect("bind");
         let addr = listener.local_addr().expect("local address");
         let peer =
             std::thread::spawn(move || peer(std::net::TcpStream::connect(addr).expect("connect")));
@@ -1090,7 +1119,7 @@ mod compio {
     fn one_receive_submission_serves_many_reads() {
         use std::io::{Read as _, Write as _};
 
-        use http_kit_io::{ReadOwned as _, Received, Timer as _, compio::Compio};
+        use http_kit_io::{ReadOwned as _, Received, Timer as _};
 
         const BUFFERS: u16 = 4;
         const BUFFER_LEN: usize = 4096;
@@ -1100,15 +1129,13 @@ mod compio {
         for incremental in CONSUMPTIONS {
             let data = super::payload()[..MESSAGE * MESSAGES].to_vec();
             let sent = data.clone();
-            run_with_ring(BUFFERS, BUFFER_LEN, incremental, async move {
+            run_with_ring(BUFFERS, BUFFER_LEN, incremental, |io| async move {
                 // The driver arms a poll on its own wake-up eventfd the first time
                 // it parks; park it once so that submission is not counted.
-                Compio::default()
-                    .sleep(std::time::Duration::from_millis(1))
-                    .await;
+                io.sleep(std::time::Duration::from_millis(1)).await;
                 // Each message waits for the one before it to be read, so the
                 // receive always finds a free buffer.
-                let (mut stream, peer) = accept_one(move |mut client| {
+                let (mut stream, peer) = accept_one(&io, move |mut client| {
                     for message in sent.chunks(MESSAGE) {
                         client.write_all(message).expect("send");
                         client.read_exact(&mut [0]).expect("wait for the read");
@@ -1163,8 +1190,8 @@ mod compio {
         for incremental in CONSUMPTIONS {
             let data = super::payload();
             let sent = data.clone();
-            run_with_ring(2, 4096, incremental, async move {
-                let (mut stream, peer) = accept_one(move |mut client| {
+            run_with_ring(2, 4096, incremental, |io| async move {
+                let (mut stream, peer) = accept_one(&io, move |mut client| {
                     client.write_all(&sent).expect("send");
                 })
                 .await;
@@ -1200,8 +1227,8 @@ mod compio {
         for incremental in CONSUMPTIONS {
             let data = "世界 せかい 세계 ".repeat(512).into_bytes();
             let sent = data.clone();
-            run_with_ring(8, 4096, incremental, async move {
-                let (mut stream, peer) = accept_one(move |mut client| {
+            run_with_ring(8, 4096, incremental, |io| async move {
+                let (mut stream, peer) = accept_one(&io, move |mut client| {
                     client.write_all(&sent).expect("send");
                 })
                 .await;
@@ -1240,8 +1267,8 @@ mod compio {
         for incremental in CONSUMPTIONS {
             let data = "世界 せかい 세계 ".repeat(4096).into_bytes();
             let sent = data.clone();
-            run_with_ring(8, 4096, incremental, async move {
-                let (mut stream, peer) = accept_one(move |mut client| {
+            run_with_ring(8, 4096, incremental, |io| async move {
+                let (mut stream, peer) = accept_one(&io, move |mut client| {
                     client.write_all(&sent).expect("send");
                 })
                 .await;
@@ -1273,18 +1300,17 @@ mod compio {
 
         let data = super::payload()[..MESSAGE * MESSAGES].to_vec();
         let sent = data.clone();
-        run_with_ring(2, 4096, true, async move {
-            let incremental = ::compio::runtime::Runtime::with_current(|runtime| {
-                runtime.buffer_pool()?.is_incremental()
-            })
-            .expect("the runtime's ring");
-            if !incremental {
-                eprintln!("the kernel consumes ring buffers whole (before Linux 6.12), skipping");
+        run_with_ring(2, 4096, true, |io| async move {
+            let io = io
+                .register_fixed_region()
+                .await
+                .expect("register receive ring");
+            if io.is_recv_ring_incremental() != Some(true) {
                 return;
             }
             // Each message waits for the one before it to be read, so each
             // read is one message.
-            let (mut stream, peer) = accept_one(move |mut client| {
+            let (mut stream, peer) = accept_one(&io, move |mut client| {
                 for message in sent.chunks(MESSAGE) {
                     client.write_all(message).expect("send");
                     client.read_exact(&mut [0]).expect("wait for the read");
@@ -1311,6 +1337,106 @@ mod compio {
             }
             peer.join().expect("peer thread");
         });
+    }
+
+    /// Two sockets sharing a single-buffer incremental ring receive distinct
+    /// payloads into consecutive slices of that one buffer; polling the second
+    /// socket before the first still hands each socket its own bytes in kernel
+    /// CQE order.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_multishot_reads_preserve_incremental_buffer_order() {
+        use std::{io::Write as _, time::Duration};
+
+        use http_kit_io::{Listen as _, Listener as _, ReadOwned as _, Received};
+
+        let first_msg = "甲: 世界 せかい 세계".as_bytes();
+        let second_msg = "乙: 你好 こんにちは 안녕하세요".as_bytes();
+
+        run_with_ring(1, 4096, true, |io| async move {
+            let io = io
+                .register_fixed_region()
+                .await
+                .expect("register receive ring");
+            if io.is_recv_ring_incremental() != Some(true) {
+                return;
+            }
+            let listener = io.bind_tcp(super::loopback()).expect("bind");
+            let addr = listener.local_addr().expect("local address");
+
+            let mut client_first = std::net::TcpStream::connect(addr).expect("connect first");
+            let (mut first, _) = listener.accept().await.expect("accept first");
+            let mut client_second = std::net::TcpStream::connect(addr).expect("connect second");
+            let (mut second, _) = listener.accept().await.expect("accept second");
+
+            // Arm multishot receives on both streams before either peer sends.
+            assert!(
+                futures_lite::future::poll_once(first.read_owned())
+                    .await
+                    .is_none()
+            );
+            assert!(
+                futures_lite::future::poll_once(second.read_owned())
+                    .await
+                    .is_none()
+            );
+
+            client_first.write_all(first_msg).expect("write first");
+            std::thread::sleep(Duration::from_millis(10));
+            client_second.write_all(second_msg).expect("write second");
+            std::thread::sleep(Duration::from_millis(10));
+
+            // Poll the second stream before the first.
+            let Received::Lent(second_buf) = second.read_owned().await.expect("read second") else {
+                panic!("expected lent buffer on second stream");
+            };
+            let Received::Lent(first_buf) = first.read_owned().await.expect("read first") else {
+                panic!("expected lent buffer on first stream");
+            };
+            assert_eq!(&*first_buf, first_msg);
+            assert_eq!(&*second_buf, second_msg);
+            assert_eq!(
+                second_buf.as_ptr(),
+                first_buf.as_ptr().wrapping_add(first_buf.len()),
+                "second completion follows first in the shared single buffer"
+            );
+        });
+    }
+
+    /// A standalone outbound stream dialed on `Compio::default()` (`Shared`)
+    /// lazily registers a provided receive buffer ring on its first read and
+    /// lends directly from it (`Received::Lent`), rather than falling back to
+    /// `Received::ReadInstead`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn outbound_shared_connect_lends_from_a_lazy_ring() {
+        use std::io::Write as _;
+
+        use http_kit_io::{Dial as _, ReadOwned as _, Received, compio::Compio};
+
+        let msg = "世界 せかい 세계".as_bytes();
+        let listener = std::net::TcpListener::bind(super::loopback()).expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let peer = std::thread::spawn(move || {
+            let (mut server, _) = listener.accept().expect("accept");
+            server.write_all(msg).expect("send");
+        });
+
+        run(async move {
+            let mut stream = Compio::default().connect(addr).await.expect("connect");
+            let mut received = Vec::with_capacity(msg.len());
+            loop {
+                match stream.read_owned().await.expect("read_owned") {
+                    Received::Lent(buf) => received.extend_from_slice(&buf),
+                    Received::End => break,
+                    Received::Owned(_) | Received::ReadInstead => {
+                        panic!("expected outbound Shared stream to lend from a lazy receive ring");
+                    }
+                }
+            }
+            assert_eq!(received, msg);
+        });
+        peer.join().expect("peer thread");
     }
 
     /// The io-wq workers of this process that are doing something other than
@@ -1928,10 +2054,12 @@ mod compio {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_runtime_drops_while_a_task_holds_a_stream_with_a_slot() {
+        use http_kit_io::compio::Compio;
         use std::io::Read as _;
 
         let peer = run(async {
-            let (stream, peer) = accept_one(|mut client| {
+            let io = Compio::default();
+            let (stream, peer) = accept_one(&io, |mut client| {
                 // The connection ends with the runtime, which drops the
                 // stream with the task holding it.
                 let _ = client.read_to_end(&mut Vec::new());

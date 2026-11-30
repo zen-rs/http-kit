@@ -23,17 +23,21 @@
 //! of its own, and the next one arms again. A splice from the socket first
 //! moves what the ring already received, so it never passes those bytes.
 //!
-//! The ring is compio's buffer pool, one per runtime: size it on the
-//! runtime's `ProactorBuilder` (`buffer_pool_size`, `buffer_pool_buffer_len`)
-//! for the connections one thread serves, and have the kernel consume its
-//! buffers incrementally with `buffer_pool_flag(IOU_PBUF_RING_INC)`. On Linux
+//! The ring is configured by [`RecvRing`] ([`Compio::with_recv_ring`]):
+//! [`Compio::register_fixed_region`] registers one for the thread's runtime so
+//! every listener and stream made from that [`Compio<Ring>`] shares it, a
+//! listener bound on a [`Shared`] [`Compio`] registers one lazily on its first
+//! accept and shares it across its accepted connections, and a standalone
+//! dialed or adopted stream on a [`Shared`] [`Compio`] registers one lazily on
+//! its first read. By default it asks
+//! the kernel to consume buffers incrementally (`IOU_PBUF_RING_INC`). On Linux
 //! 6.12 and later a completion then fills only as much of a buffer as it
 //! received and marks the buffer `IORING_CQE_F_BUF_MORE` while it keeps it;
-//! the next completion, of this connection or another on the thread,
+//! the next completion, of this connection or another sharing the ring,
 //! continues in it, so small reads share a buffer instead of taking one each.
 //! A buffer goes back to the ring once the kernel has finished with it and
 //! every read lent out of it is released. An earlier kernel rejects the flag
-//! when the ring registers, and compio then registers the ring without it:
+//! when the ring registers, and the ring is then registered without it:
 //! buffers are consumed whole, one per completion.
 //!
 //! On Linux over io_uring a TCP stream's
@@ -85,14 +89,14 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
-    num::NonZeroU16,
+    num::{NonZeroU16, NonZeroUsize},
     time::Instant,
 };
 
 #[cfg(not(target_os = "linux"))]
 use ::compio::io::{AsyncRead, AsyncWrite};
 use ::compio::net;
-use compio_buf::{BufResult, IoBuf, IoBufMut, IoVectoredBuf};
+use compio_buf::{BufResult, IoBuf, IoBufMut, IoVectoredBuf, SetLenExt as _};
 
 use crate::{
     Datagram, Dial, FromStd, Listen,
@@ -107,16 +111,22 @@ use crate::{DialUnix, FromStdUnix, ListenUnix};
 #[cfg(target_os = "linux")]
 mod fixed;
 #[cfg(target_os = "linux")]
+mod ring;
+#[cfg(target_os = "linux")]
 pub use fixed::{FixedBufMut, FixedRegion};
+#[cfg(target_os = "linux")]
+pub use ring::RecvBuf;
 
 /// The compio implementation. compio keeps its runtime per thread, and every
 /// operation goes to the current thread's; this holds the operator's
-/// settings, [`ZeroCopySend`], [`FileTable`] and [`FixedBuffers`], which every
-/// stream it creates or adopts shares, and its [`Scope`]: [`Shared`], the
-/// settings alone, which any thread may hold, or [`Ring`], what one ring
-/// registered for its streams, which stays on the ring's thread.
+/// settings, [`RecvRing`], [`ZeroCopySend`], [`FileTable`] and
+/// [`FixedBuffers`], which every stream it creates or adopts shares, and its
+/// [`Scope`]: [`Shared`], the settings alone, which any thread may hold, or
+/// [`Ring`], what one ring registered for its streams, which stays on the
+/// ring's thread.
 #[derive(Debug, Clone)]
 pub struct Compio<R = Shared> {
+    recv_ring: RecvRing,
     zero_copy: ZeroCopySend,
     file_table: FileTable,
     fixed_buffers: FixedBuffers,
@@ -139,6 +149,11 @@ mod sealed {
         /// stream sends from.
         #[cfg(target_os = "linux")]
         fn fixed_region(&self) -> Option<&super::FixedRegion>;
+
+        /// How a standalone stream created on this scope obtains its provided
+        /// receive buffer ring.
+        #[cfg(target_os = "linux")]
+        fn ring_source(&self, config: super::RecvRing) -> super::recv::RingSource;
     }
 }
 
@@ -153,6 +168,11 @@ impl sealed::Scope for Shared {
     fn fixed_region(&self) -> Option<&FixedRegion> {
         None
     }
+
+    #[cfg(target_os = "linux")]
+    fn ring_source(&self, config: RecvRing) -> recv::RingSource {
+        recv::RingSource::Lazy(config)
+    }
 }
 
 /// What one ring registered for its streams, beside the settings:
@@ -166,6 +186,8 @@ impl sealed::Scope for Shared {
 pub struct Ring {
     #[cfg(target_os = "linux")]
     region: Option<FixedRegion>,
+    #[cfg(target_os = "linux")]
+    recv_ring: Option<ring::ProvidedRing>,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -176,11 +198,21 @@ impl sealed::Scope for Ring {
     fn fixed_region(&self) -> Option<&FixedRegion> {
         self.region.as_ref()
     }
+
+    #[cfg(target_os = "linux")]
+    fn ring_source(&self, _config: RecvRing) -> recv::RingSource {
+        recv::RingSource::Registered(
+            self.recv_ring
+                .as_ref()
+                .and_then(ring::ProvidedRing::for_stream),
+        )
+    }
 }
 
 impl Default for Compio {
     fn default() -> Self {
         Self {
+            recv_ring: RecvRing::default(),
             zero_copy: ZeroCopySend::default(),
             file_table: FileTable::default(),
             fixed_buffers: FixedBuffers::default(),
@@ -190,28 +222,35 @@ impl Default for Compio {
 }
 
 impl Compio {
-    /// Registers the current thread's ring's region, [`FixedBuffers::bytes`]
-    /// large, and returns this implementation for the ring, carrying it: its
-    /// streams then send zero-copy writes from the region when their bytes
-    /// lie in it, and [`fixed_region`](Compio::fixed_region) hands the region
-    /// out to fill.
+    /// Registers the current thread's provided receive buffer ring
+    /// ([`RecvRing`]) and, when [`FixedBuffers::bytes`] is non-zero, its
+    /// region of registered buffers, returning this implementation for the
+    /// ring: its streams share that receive ring and send zero-copy writes
+    /// from the region when their bytes lie in it, and `Compio::fixed_region`
+    /// hands the region out to fill.
     ///
-    /// Call it once per ring, inside the ring's runtime. Without a region to
-    /// register (a size of `0`, a runtime on polling, a platform other than
-    /// Linux) the ring carries none.
+    /// Call it once per ring, inside the ring's runtime. On a runtime on
+    /// polling or a platform other than Linux, nothing is registered.
     ///
     /// # Errors
     ///
-    /// Fails if the region cannot be mapped or the kernel refuses to register
-    /// it: over `RLIMIT_MEMLOCK`, or on a ring that already has registered
-    /// buffers.
+    /// Fails if the receive ring or fixed-buffer region cannot be mapped or
+    /// the kernel refuses to register it: over `RLIMIT_MEMLOCK`, or on a ring
+    /// that already has registered fixed buffers.
     pub async fn register_fixed_region(&self) -> io::Result<Compio<Ring>> {
+        #[cfg(target_os = "linux")]
+        let recv_ring = ring::ProvidedRing::register(self.recv_ring)?;
+        #[cfg(target_os = "linux")]
+        let region = FixedRegion::register(self.fixed_buffers.bytes()).await?;
         let scope = Ring {
             #[cfg(target_os = "linux")]
-            region: FixedRegion::register(self.fixed_buffers.bytes()).await?,
+            region,
+            #[cfg(target_os = "linux")]
+            recv_ring,
             _thread: std::marker::PhantomData,
         };
         Ok(Compio {
+            recv_ring: self.recv_ring,
             zero_copy: self.zero_copy.clone(),
             file_table: self.file_table.clone(),
             fixed_buffers: self.fixed_buffers.clone(),
@@ -229,10 +268,23 @@ impl Compio<Ring> {
         self.scope.region.as_ref()
     }
 
+    /// Whether the ring's provided receive buffer ring consumes buffers
+    /// incrementally (`IOU_PBUF_RING_INC`), or `None` when no receive ring was
+    /// registered (a runtime on polling, or a kernel before Linux 5.19).
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn is_recv_ring_incremental(&self) -> Option<bool> {
+        self.scope
+            .recv_ring
+            .as_ref()
+            .map(ring::ProvidedRing::is_incremental)
+    }
+
     /// The settings alone, for another thread.
     #[must_use]
     pub fn shared(&self) -> Compio {
         Compio {
+            recv_ring: self.recv_ring,
             zero_copy: self.zero_copy.clone(),
             file_table: self.file_table.clone(),
             fixed_buffers: self.fixed_buffers.clone(),
@@ -242,6 +294,19 @@ impl Compio<Ring> {
 }
 
 impl<R: Scope> Compio<R> {
+    /// This implementation with its rings' provided receive buffer rings
+    /// configured as `recv_ring` says.
+    #[must_use]
+    pub fn with_recv_ring(self, recv_ring: RecvRing) -> Self {
+        Self { recv_ring, ..self }
+    }
+
+    /// The provided receive buffer ring configuration its rings use.
+    #[must_use]
+    pub const fn recv_ring(&self) -> RecvRing {
+        self.recv_ring
+    }
+
     /// This implementation with its rings' regions of registered buffers
     /// sized as `fixed_buffers` says.
     #[must_use]
@@ -438,6 +503,75 @@ impl FixedBuffers {
     }
 }
 
+/// Configuration of a ring's provided receive buffer ring
+/// (`IORING_REGISTER_PBUF_RING`), on Linux over io_uring.
+///
+/// [`Compio::register_fixed_region`] registers one ring per serving thread
+/// from this setting so every listener and dialed or adopted stream on that
+/// [`Compio<Ring>`] shares it; on a [`Shared`] [`Compio`], a listener registers
+/// one lazily on its first accept and shares it across all connections accepted
+/// from that listener, while a standalone dialed or adopted stream registers
+/// one lazily on its first read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecvRing {
+    buffers: NonZeroU16,
+    buffer_len: NonZeroUsize,
+    incremental: bool,
+}
+
+impl RecvRing {
+    /// Default buffer count per ring (8 buffers).
+    pub const DEFAULT_BUFFERS: NonZeroU16 = NonZeroU16::new(8).unwrap();
+    /// Default byte length of each buffer in the ring (8 KiB).
+    pub const DEFAULT_BUFFER_LEN: NonZeroUsize = NonZeroUsize::new(8 * 1024).unwrap();
+
+    /// A receive ring of `buffers` buffers (rounded up to a power of two,
+    /// capped at `32768`) of `buffer_len` bytes each, requesting incremental
+    /// consumption (`IOU_PBUF_RING_INC`) by default.
+    #[must_use]
+    pub const fn new(buffers: NonZeroU16, buffer_len: NonZeroUsize) -> Self {
+        Self {
+            buffers,
+            buffer_len,
+            incremental: true,
+        }
+    }
+
+    /// Whether to request incremental buffer consumption
+    /// (`IOU_PBUF_RING_INC`, Linux 6.12 and later). Kernels before 6.12 fall
+    /// back to whole-buffer consumption automatically.
+    #[must_use]
+    pub const fn with_incremental(mut self, incremental: bool) -> Self {
+        self.incremental = incremental;
+        self
+    }
+
+    /// Requested number of buffers in the ring.
+    #[must_use]
+    pub const fn buffers(&self) -> NonZeroU16 {
+        self.buffers
+    }
+
+    /// Byte length of each buffer in the ring.
+    #[must_use]
+    pub const fn buffer_len(&self) -> NonZeroUsize {
+        self.buffer_len
+    }
+
+    /// Whether incremental buffer consumption (`IOU_PBUF_RING_INC`) is
+    /// requested.
+    #[must_use]
+    pub const fn incremental(&self) -> bool {
+        self.incremental
+    }
+}
+
+impl Default for RecvRing {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_BUFFERS, Self::DEFAULT_BUFFER_LEN)
+    }
+}
+
 impl<R: Scope> Timer for Compio<R> {
     fn sleep_until(&self, deadline: Instant) -> impl Future<Output = ()> {
         ::compio::time::sleep_until(deadline)
@@ -545,9 +679,10 @@ trait Socket: Clone + Fd + 'static {
     /// sockets only (`tcp_init_sock`).
     #[cfg(target_os = "linux")]
     const ZERO_COPY: bool;
-    /// The descriptor, shared with an operation that outlives a call.
+    /// The descriptor and per-socket readiness state, shared with an operation
+    /// that outlives a call.
     #[cfg(target_os = "linux")]
-    fn shared_fd(&self) -> ::compio::driver::SharedFd<socket2::Socket>;
+    fn shared_fd(&self) -> ::compio::driver::SharedFd<net::SocketWithState>;
     #[cfg(not(target_os = "linux"))]
     fn read<B: IoBufMut>(&self, buf: B) -> impl Future<Output = BufResult<usize, B>>;
     #[cfg(not(target_os = "linux"))]
@@ -574,7 +709,7 @@ macro_rules! impl_socket {
             const ZERO_COPY: bool = $zero_copy;
 
             #[cfg(target_os = "linux")]
-            fn shared_fd(&self) -> ::compio::driver::SharedFd<socket2::Socket> {
+            fn shared_fd(&self) -> ::compio::driver::SharedFd<net::SocketWithState> {
                 ::compio::driver::ToSharedFd::to_shared_fd(self)
             }
 
@@ -655,11 +790,6 @@ pub struct Stream<S> {
     /// names it by once it has one.
     #[cfg(target_os = "linux")]
     file: files::File,
-    /// The last receive of its own found the socket empty: the next one waits
-    /// for data before trying (`IORING_RECVSEND_POLL_FIRST`), as compio's
-    /// stream does.
-    #[cfg(target_os = "linux")]
-    recv_empty: std::cell::Cell<bool>,
     /// The region of registered buffers of the stream's ring, which a
     /// zero-copy write whose bytes lie in it is sent from.
     #[cfg(target_os = "linux")]
@@ -676,6 +806,19 @@ pub struct Stream<S> {
 )]
 impl<S: Socket> Stream<S> {
     fn new<R: Scope>(inner: S, io: &Compio<R>) -> Self {
+        Self::new_with_ring(
+            inner,
+            io,
+            #[cfg(target_os = "linux")]
+            sealed::Scope::ring_source(&io.scope, io.recv_ring()),
+        )
+    }
+
+    fn new_with_ring<R: Scope>(
+        inner: S,
+        io: &Compio<R>,
+        #[cfg(target_os = "linux")] recv_ring: recv::RingSource,
+    ) -> Self {
         // Only Linux sends zero-copy and registers files.
         #[cfg(not(target_os = "linux"))]
         let _ = io;
@@ -693,11 +836,9 @@ impl<S: Socket> Stream<S> {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             nonblocking: std::cell::Cell::new(false),
             #[cfg(target_os = "linux")]
-            recv: recv::Recv::default(),
+            recv: recv::Recv::new(recv_ring),
             #[cfg(target_os = "linux")]
             zero_copy: io.zero_copy.clone(),
-            #[cfg(target_os = "linux")]
-            recv_empty: std::cell::Cell::new(false),
             #[cfg(target_os = "linux")]
             fixed: sealed::Scope::fixed_region(&io.scope).and_then(FixedRegion::for_stream),
             #[cfg(target_os = "linux")]
@@ -751,22 +892,17 @@ impl<S> Stream<S> {
 )]
 impl<S: Socket> Stream<S> {
     async fn recv<B: IoBufMut>(&self, mut buf: B) -> BufResult<usize, B> {
-        use ::compio::driver::{
-            PollFirst as _,
-            op::{Recv, RecvFlags},
-        };
+        use ::compio::driver::op::{Recv, RecvFlags};
         use compio_buf::IntoInner as _;
 
         // compio writes from the start but only ever grows the length; the
         // contract is a length of exactly what was read.
         buf.clear();
-        let mut op = Recv::new(self.inner.shared_fd(), buf, RecvFlags::empty());
-        if self.recv_empty.get() {
-            op.poll_first();
-        }
+        let fd = self.inner.shared_fd();
+        let op = Recv::new(fd.clone(), buf, RecvFlags::empty());
         let (BufResult(res, op), extra) = self.file.submit_with_extra(op).await;
-        if let Some(Ok(nonempty)) = extra.map(|extra| extra.sock_nonempty()) {
-            self.recv_empty.set(!nonempty);
+        if let Some(extra) = extra {
+            extra.update_socket_state(&fd);
         }
         let mut buf = op.into_inner();
         if let Ok(n) = res {
@@ -1468,7 +1604,10 @@ mod files {
         /// stream is gone, so that dropping a stream starts no task: a
         /// runtime being dropped drops its tasks, and may be handed no new
         /// one meanwhile.
-        pub(super) fn new(socket: SharedFd<socket2::Socket>, table: &super::FileTable) -> Self {
+        pub(super) fn new(
+            socket: SharedFd<::compio::net::SocketWithState>,
+            table: &super::FileTable,
+        ) -> Self {
             let fd = socket.as_raw_fd();
             let slot = Rc::new(Slot::default());
             let slots = table.slots();
@@ -1571,8 +1710,8 @@ mod files {
     ///
     /// A keeper dropped with its runtime leaves the slot taken, which is
     /// right: the ring goes with the runtime, and its table with it.
-    async fn keep(slot: Rc<Slot>, socket: SharedFd<socket2::Socket>, slots: u32) {
-        let taken = take_slot(socket, slots).await;
+    async fn keep(slot: Rc<Slot>, socket: SharedFd<::compio::net::SocketWithState>, slots: u32) {
+        let taken = take_slot(&slot, socket, slots).await;
         if let State::Dropped = slot.state.take() {
             if let Ok(Some(index)) = taken {
                 remove(index).await;
@@ -1606,10 +1745,14 @@ mod files {
     /// The slot the kernel allocates for `socket`, registering the ring's
     /// table first if it has none; `None` where there is no room or no
     /// allocation.
-    async fn take_slot(socket: SharedFd<socket2::Socket>, slots: u32) -> io::Result<Option<u32>> {
+    async fn take_slot(
+        slot: &Rc<Slot>,
+        socket: SharedFd<::compio::net::SocketWithState>,
+        slots: u32,
+    ) -> io::Result<Option<u32>> {
         let mut registered = false;
         loop {
-            let op = FilesUpdate::install(socket.clone());
+            let op = FilesUpdate::install(socket.clone(), slot);
             let BufResult(res, op) = ::compio::runtime::submit(op).await;
             let Err(error) = res else {
                 return Ok(Some(op.slot()));
@@ -1665,15 +1808,20 @@ mod files {
         /// descriptor is installed, the slot the kernel allocated for it.
         fd: RawFd,
         offset: i32,
+        /// The stream's slot record, updated synchronously in `set_result` as
+        /// soon as the kernel installs the descriptor so operations woken in
+        /// the same CQE batch already address the allocated slot.
+        slot: Option<Rc<Slot>>,
         /// The socket being installed, open until the kernel holds it.
-        _socket: Option<SharedFd<socket2::Socket>>,
+        _socket: Option<SharedFd<::compio::net::SocketWithState>>,
     }
 
     impl FilesUpdate {
-        fn install(socket: SharedFd<socket2::Socket>) -> Self {
+        fn install(socket: SharedFd<::compio::net::SocketWithState>, slot: &Rc<Slot>) -> Self {
             Self {
                 fd: socket.as_raw_fd(),
                 offset: IORING_FILE_INDEX_ALLOC,
+                slot: Some(Rc::clone(slot)),
                 _socket: Some(socket),
             }
         }
@@ -1682,6 +1830,7 @@ mod files {
             Self {
                 fd: -1,
                 offset: index.cast_signed(),
+                slot: None,
                 _socket: None,
             }
         }
@@ -1711,6 +1860,17 @@ mod files {
 
         fn call_blocking(&mut self, (): &mut ()) -> io::Result<usize> {
             Err(unsupported())
+        }
+
+        unsafe fn set_result(&mut self, (): &mut (), res: &io::Result<usize>, _: &Extra) {
+            if res.is_ok()
+                && let Some(slot) = &self.slot
+            {
+                match slot.state.take() {
+                    State::Installing => slot.state.set(State::Fixed(self.slot())),
+                    other => slot.state.set(other),
+                }
+            }
         }
     }
 
@@ -1921,48 +2081,7 @@ mod zero_copy {
     }
 }
 
-/// Bytes a multishot receive put in a buffer of the runtime's ring, lent to
-/// the reader by [`ReadOwned`](crate::ReadOwned). Dropping it releases them,
-/// handing the buffer back to the ring unless the kernel still fills it or
-/// other bytes lent out of it are held, so a reader holds it only as long as
-/// it needs the bytes.
-#[cfg(target_os = "linux")]
-pub struct RecvBuf {
-    buf: ::compio::driver::BufferRef,
-    /// How much of the buffer was already read.
-    start: usize,
-}
-
-#[cfg(target_os = "linux")]
-impl RecvBuf {
-    const fn new(buf: ::compio::driver::BufferRef) -> Self {
-        Self { buf, start: 0 }
-    }
-
-    const fn advance(&mut self, n: usize) {
-        self.start += n;
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl std::ops::Deref for RecvBuf {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        &self.buf[self.start..]
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl fmt::Debug for RecvBuf {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RecvBuf")
-            .field("len", &self.len())
-            .finish_non_exhaustive()
-    }
-}
-
-/// Multishot receive on io_uring into the runtime's provided buffer ring.
+/// Multishot receive on io_uring into a provided buffer ring.
 ///
 /// The operation belongs to the stream, not to a read, so a read a caller
 /// abandons (one raced against a timeout) leaves it armed with whatever it
@@ -1971,39 +2090,37 @@ impl fmt::Debug for RecvBuf {
 /// or for good when the reader stops reading ahead.
 #[cfg(target_os = "linux")]
 mod recv {
-    use std::{cell::RefCell, collections::VecDeque, io};
+    use std::{cell::RefCell, collections::VecDeque, io, rc::Rc};
 
-    use ::compio::{
-        driver::{
-            SharedFd,
-            op::{RecvFlags, RecvMulti},
-        },
-        runtime::{
-            BufferPool, CancelToken, Runtime, StreamExt as _, SubmitMultiManaged, WithCancel,
-        },
-    };
-    use compio_buf::{BufResult, IoBufMut};
+    use ::compio::runtime::{CancelToken, StreamExt as _, SubmitMulti, WithCancel};
+    use compio_buf::{BufResult, IoBufMut, SetLenExt as _};
     use futures_lite::StreamExt as _;
 
-    use super::{RecvBuf, Socket, files};
+    use super::{RecvBuf, RecvRing, Socket, files, ring};
     use crate::{
         Received,
         splice::{Pipe, Spliced},
     };
 
-    type Op =
-        WithCancel<SubmitMultiManaged<files::Addressed<RecvMulti<SharedFd<socket2::Socket>>>>>;
+    type Op = WithCancel<SubmitMulti<files::Addressed<ring::RecvMultiRing>>>;
+
+    /// How a stream obtains its provided receive buffer ring.
+    #[derive(Debug)]
+    pub enum RingSource {
+        /// Already resolved for this ring (shared from [`super::Compio<super::Ring>`]
+        /// or a listener's lazy `OnceCell`, or `None` when the runtime is not
+        /// on io_uring).
+        Registered(Option<ring::ProvidedRing>),
+        /// Standalone stream on [`super::Compio<super::Shared>`]: registers its
+        /// ring lazily on the current thread's runtime on first read.
+        Lazy(RecvRing),
+    }
 
     /// The receive side of one stream.
-    #[derive(Default)]
     pub(super) struct Recv(RefCell<State>);
 
-    #[derive(Default)]
     struct State {
-        /// The thread's ring, looked up on the first read: `Some(None)` where
-        /// there is none (the runtime is not on io_uring, or the kernel
-        /// refused the ring).
-        ring: Option<Option<BufferPool>>,
+        ring: RingSource,
         armed: Option<Armed>,
         /// Bytes received ahead of the reader, in order; the first may be
         /// partly read.
@@ -2017,9 +2134,10 @@ mod recv {
         stopped: bool,
     }
 
-    /// The armed receive and the token that cancels it.
+    /// The armed receive, its CQE-sliced buffers, and the token that cancels it.
     struct Armed {
         op: Op,
+        lent: ring::LentQueue,
         cancel: CancelToken,
     }
 
@@ -2051,38 +2169,46 @@ mod recv {
     }
 
     impl Armed {
-        fn new<S: Socket>(socket: &S, file: &files::File, ring: &BufferPool) -> io::Result<Self> {
-            // A length of 0 receives up to a whole ring buffer at a time.
-            let op = RecvMulti::new(socket.shared_fd(), ring, 0, RecvFlags::empty())?;
+        fn new<S: Socket>(
+            socket: &S,
+            file: &files::File,
+            ring: &ring::ProvidedRing,
+        ) -> io::Result<Self> {
+            let lent = Rc::new(RefCell::new(VecDeque::new()));
+            let op = ring::RecvMultiRing::new(socket.shared_fd(), ring.clone(), Rc::clone(&lent));
             let op = file.address(op).map_err(|(e, _)| e)?;
             let cancel = CancelToken::new();
-            let op = ::compio::runtime::submit_multi(op)
-                .into_managed(ring.clone())
-                .with_cancel(cancel.clone());
-            Ok(Self { op, cancel })
+            let op = ::compio::runtime::submit_multi(op).with_cancel(cancel.clone());
+            Ok(Self { op, lent, cancel })
+        }
+
+        async fn next(&mut self) -> Option<io::Result<Option<RecvBuf>>> {
+            let BufResult(res, _) = self.op.next().await?;
+            Some(match res {
+                Ok(0) => Ok(None),
+                Ok(_) => self
+                    .lent
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("every non-empty completion recorded a buffer")
+                    .map(Some),
+                Err(error) => Err(error),
+            })
+        }
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            self.lent.borrow_mut().clear();
         }
     }
 
     /// Whether a receive ended because the ring had no free buffer: compio's
     /// io_uring driver reports `ENOBUFS` as a [`io::ErrorKind::ResourceBusy`]
-    /// error of its own, without the OS code (compio-driver 0.12,
+    /// error of its own, without the OS code (`compio_driver`,
     /// `create_result`), which a real `EBUSY` would carry.
     fn ring_dry(error: &io::Error) -> bool {
         error.kind() == io::ErrorKind::ResourceBusy && error.raw_os_error().is_none()
-    }
-
-    /// The thread's ring, looked up once per stream.
-    fn ring(ring: &mut Option<Option<BufferPool>>) -> Option<BufferPool> {
-        ring.get_or_insert_with(|| {
-            Runtime::with_current(|runtime| {
-                if runtime.driver_type().is_iouring() {
-                    runtime.buffer_pool().ok()
-                } else {
-                    None
-                }
-            })
-        })
-        .clone()
     }
 
     impl State {
@@ -2111,18 +2237,27 @@ mod recv {
                 let armed = match &mut self.armed {
                     Some(armed) => armed,
                     slot @ None => {
-                        let Some(ring) = ring(&mut self.ring) else {
-                            return Ok(Next::ReadInstead);
+                        let ring = match &self.ring {
+                            RingSource::Registered(Some(ring)) => ring,
+                            RingSource::Registered(None) => return Ok(Next::ReadInstead),
+                            RingSource::Lazy(config) => {
+                                let registered = ring::ProvidedRing::register(*config)?;
+                                self.ring = RingSource::Registered(registered);
+                                let RingSource::Registered(Some(ring)) = &self.ring else {
+                                    return Ok(Next::ReadInstead);
+                                };
+                                ring
+                            }
                         };
-                        slot.insert(Armed::new(socket, file, &ring)?)
+                        slot.insert(Armed::new(socket, file, ring)?)
                     }
                 };
-                match armed.op.next().await {
+                match armed.next().await {
                     // The kernel ended the receive with its last completion:
                     // arm another.
                     None => self.armed = None,
                     Some(Ok(Some(buf))) if !buf.is_empty() => {
-                        return Ok(Next::Buf(RecvBuf::new(buf)));
+                        return Ok(Next::Buf(buf));
                     }
                     Some(Ok(_)) => {
                         self.armed = None;
@@ -2146,10 +2281,10 @@ mod recv {
                 if !armed.cancel.is_cancelled() {
                     armed.cancel.clone().cancel();
                 }
-                match armed.op.next().await {
+                match armed.next().await {
                     None => self.armed = None,
                     Some(Ok(Some(buf))) if !buf.is_empty() => {
-                        self.held.push_back(RecvBuf::new(buf));
+                        self.held.push_back(buf);
                     }
                     Some(Ok(_)) => self.end = Some(End::Eof),
                     Some(Err(error))
@@ -2161,6 +2296,17 @@ mod recv {
     }
 
     impl Recv {
+        pub(super) fn new(ring: RingSource) -> Self {
+            Self(RefCell::new(State {
+                ring,
+                armed: None,
+                held: VecDeque::new(),
+                end: None,
+                exhausted: false,
+                stopped: false,
+            }))
+        }
+
         /// [`Read::read`](crate::Read::read): copies what was received into
         /// `buf`, keeping what does not fit.
         #[expect(
@@ -2173,7 +2319,8 @@ mod recv {
             file: &files::File,
             mut buf: B,
         ) -> Copied<B> {
-            if buf.as_uninit().is_empty() {
+            // SAFETY: only the slice length is checked; no byte is written.
+            if unsafe { buf.as_uninit() }.is_empty() {
                 buf.clear();
                 return Copied::Done(BufResult(Ok(0), buf));
             }
@@ -2266,7 +2413,9 @@ mod recv {
     /// Copies as much of `bytes` as fits into `buf`, from its start, and sets
     /// its length to that.
     fn copy_into<B: IoBufMut>(buf: &mut B, bytes: &[u8]) -> usize {
-        let room = buf.as_uninit();
+        // SAFETY: `copy_into` writes `0..n` with initialized bytes and sets the
+        // buffer length to `n` immediately afterwards.
+        let room = unsafe { buf.as_uninit() };
         let n = room.len().min(bytes.len());
         // SAFETY: `room` has at least `n` bytes, and a ring buffer never
         // overlaps the caller's.
@@ -2295,15 +2444,16 @@ mod multishot {
 
     use ::compio::{
         driver::{SharedFd, ToSharedFd, op::AcceptMulti},
+        net::SocketWithState,
         runtime::SubmitMulti,
     };
     use compio_buf::{BufResult, IntoInner as _};
     use futures_core::stream::FusedStream as _;
     use futures_lite::StreamExt as _;
 
-    type Op = SubmitMulti<AcceptMulti<SharedFd<socket2::Socket>>>;
+    type Op = SubmitMulti<AcceptMulti<SharedFd<SocketWithState>>>;
 
-    fn arm(listener: &impl ToSharedFd<socket2::Socket>) -> Op {
+    fn arm(listener: &impl ToSharedFd<SocketWithState>) -> Op {
         ::compio::runtime::submit_multi(AcceptMulti::new(listener.to_shared_fd()))
     }
 
@@ -2312,7 +2462,7 @@ mod multishot {
 
     impl Accepts {
         /// An accept not yet submitted: the first `next` submits it.
-        pub(super) fn new(listener: &impl ToSharedFd<socket2::Socket>) -> Self {
+        pub(super) fn new(listener: &impl ToSharedFd<SocketWithState>) -> Self {
             Self(RefCell::new(arm(listener)))
         }
 
@@ -2326,13 +2476,14 @@ mod multishot {
         )]
         pub(super) async fn next(
             &self,
-            listener: &impl ToSharedFd<socket2::Socket>,
+            listener: &impl ToSharedFd<SocketWithState>,
         ) -> Option<io::Result<OwnedFd>> {
             let mut op = self.0.try_borrow_mut().ok()?;
-            let BufResult(res, _) = op
+            let BufResult(res, extra) = op
                 .next()
                 .await
                 .expect("a terminated accept is replaced in the poll that ends it");
+            extra.update_socket_state(&listener.to_shared_fd());
             if !op.is_terminated() {
                 // SAFETY: a multishot completion hands over the accepted
                 // descriptor, which nothing else owns.
@@ -2358,12 +2509,34 @@ mod multishot {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn listener_recv_ring<R: Scope>(
+    io: &Compio<R>,
+    cached: &std::cell::OnceCell<Option<ring::ProvidedRing>>,
+) -> io::Result<recv::RingSource> {
+    match sealed::Scope::ring_source(&io.scope, io.recv_ring()) {
+        source @ recv::RingSource::Registered(_) => Ok(source),
+        recv::RingSource::Lazy(config) => {
+            if let Some(ring) = cached.get() {
+                return Ok(recv::RingSource::Registered(
+                    ring.as_ref().and_then(ring::ProvidedRing::for_stream),
+                ));
+            }
+            let ring = ring::ProvidedRing::register(config)?;
+            let _ = cached.set(ring.clone());
+            Ok(recv::RingSource::Registered(ring))
+        }
+    }
+}
+
 /// A listening TCP socket.
 #[derive(Debug)]
 pub struct TcpListener<R = Shared> {
     inner: net::TcpListener,
     #[cfg(target_os = "linux")]
     accepts: multishot::Accepts,
+    #[cfg(target_os = "linux")]
+    recv_ring: std::cell::OnceCell<Option<ring::ProvidedRing>>,
     /// The settings each accepted stream shares.
     io: Compio<R>,
 }
@@ -2373,6 +2546,8 @@ impl<R: Scope> TcpListener<R> {
         Self {
             #[cfg(target_os = "linux")]
             accepts: multishot::Accepts::new(&inner),
+            #[cfg(target_os = "linux")]
+            recv_ring: std::cell::OnceCell::new(),
             inner,
             io,
         }
@@ -2398,15 +2573,23 @@ impl<R: Scope> Listener for TcpListener<R> {
 
     async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
         #[cfg(target_os = "linux")]
-        if let Some(accepted) = self.accepts.next(&self.inner).await {
-            // A multishot accept shares one address buffer between its
-            // completions, so it reports no peer.
-            let stream = net::TcpStream::from_std(accepted?.into())?;
-            let peer = stream.peer_addr()?;
-            return Ok((self.io.tcp_stream(stream), peer));
+        {
+            let ring = listener_recv_ring(&self.io, &self.recv_ring)?;
+            if let Some(accepted) = self.accepts.next(&self.inner).await {
+                // A multishot accept shares one address buffer between its
+                // completions, so it reports no peer.
+                let stream = net::TcpStream::from_std(accepted?.into())?;
+                let peer = stream.peer_addr()?;
+                return Ok((Stream::new_with_ring(stream, &self.io, ring), peer));
+            }
+            let (stream, peer) = self.inner.accept().await?;
+            Ok((Stream::new_with_ring(stream, &self.io, ring), peer))
         }
-        let (stream, peer) = self.inner.accept().await?;
-        Ok((self.io.tcp_stream(stream), peer))
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (stream, peer) = self.inner.accept().await?;
+            Ok((self.io.tcp_stream(stream), peer))
+        }
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -2421,6 +2604,8 @@ pub struct UnixListener<R = Shared> {
     inner: net::UnixListener,
     #[cfg(target_os = "linux")]
     accepts: multishot::Accepts,
+    #[cfg(target_os = "linux")]
+    recv_ring: std::cell::OnceCell<Option<ring::ProvidedRing>>,
     /// The settings each accepted stream shares.
     io: Compio<R>,
 }
@@ -2431,6 +2616,8 @@ impl<R: Scope> UnixListener<R> {
         Self {
             #[cfg(target_os = "linux")]
             accepts: multishot::Accepts::new(&inner),
+            #[cfg(target_os = "linux")]
+            recv_ring: std::cell::OnceCell::new(),
             inner,
             io,
         }
@@ -2457,13 +2644,19 @@ impl<R: Scope> Listener for UnixListener<R> {
 
     async fn accept(&self) -> io::Result<(UnixStream, Self::Addr)> {
         #[cfg(target_os = "linux")]
-        let stream = match self.accepts.next(&self.inner).await {
-            Some(accepted) => net::UnixStream::from_std(accepted?.into())?,
-            None => self.inner.accept().await?.0,
+        let stream = {
+            let ring = listener_recv_ring(&self.io, &self.recv_ring)?;
+            let inner = match self.accepts.next(&self.inner).await {
+                Some(accepted) => net::UnixStream::from_std(accepted?.into())?,
+                None => self.inner.accept().await?.0,
+            };
+            Stream::new_with_ring(inner, &self.io, ring)
         };
         #[cfg(not(target_os = "linux"))]
-        let (stream, _) = self.inner.accept().await?;
-        let stream = UnixStream::new(stream, &self.io);
+        let stream = {
+            let (inner, _) = self.inner.accept().await?;
+            UnixStream::new(inner, &self.io)
+        };
         let peer = stream.peer_addr()?;
         Ok((stream, peer))
     }

@@ -26,21 +26,22 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    task::Poll,
     thread::ThreadId,
 };
 
 use ::compio::{
-    driver::{
-        SharedFd,
-        op::{ReadFixedAt, SendFlags, SendVectoredZcFixed, SendZcFixed},
-    },
+    driver::{Decision, Extra, IourOpCode, OpEntry, PollOpCode, SharedFd, op::SendFlags},
     runtime::Runtime,
 };
 use bytes::Bytes;
-use compio_buf::{BufResult, IntoInner as _, IoBuf, IoBufMut, IoVectoredBuf, SetLen};
+use compio_buf::{BufResult, IntoInner, IoBuf, IoBufExt as _, IoBufMut, IoVectoredBuf, SetLen};
+use io_uring::{opcode, types::Fd};
+use linux_raw_sys::io_uring::io_uring_register_op;
 use offset_allocator::{Allocation, Allocator};
 
 use super::{Socket, Stream};
+use crate::sys::unix::Identity;
 
 /// The bytes one unit of the allocator stands for. The allocator counts in
 /// `u32` units, and the kernel registers a buffer of at most 1 TiB
@@ -68,9 +69,9 @@ struct Region {
     /// The spans given back, from any thread, since the last allocation.
     freed: mpsc::Receiver<Allocation>,
     free: mpsc::Sender<Allocation>,
-    /// The ring the region is registered on: its thread, and its descriptor,
-    /// which no other ring has while it lives.
-    ring: (ThreadId, RawFd),
+    /// The ring the region is registered on: its thread, descriptor, and file
+    /// identity.
+    ring: (ThreadId, RawFd, Identity),
     /// Whether the kernel takes a registered buffer on a vectored zero-copy
     /// send (Linux 6.15), as a probe at registration found.
     vectored: bool,
@@ -105,11 +106,67 @@ impl Drop for Mapping {
 /// A broken contract: a panic in a debug build, and in a release build,
 /// where this runs inside a user's application, a log.
 #[track_caller]
-fn violated(what: &str) {
+pub(super) fn violated(what: &str) {
     if cfg!(debug_assertions) {
         panic!("{what}");
     }
     tracing::error!("{what}");
+}
+
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "registered buffers are only supported on io_uring",
+    )
+}
+
+/// Registers `bufs` on `runtime`'s ring (`IORING_REGISTER_BUFFERS`).
+///
+/// # Safety
+///
+/// Every buffer in `bufs` must stay mapped and valid until the buffers are
+/// unregistered or the ring is destroyed.
+unsafe fn register_buffers(runtime: &Runtime, bufs: &[libc::iovec]) -> io::Result<()> {
+    if !runtime.driver_type().is_iouring() {
+        return Err(unsupported());
+    }
+    // SAFETY: `bufs` points to `bufs.len()` valid `iovec` entries, which the
+    // caller keeps mapped while registered on this ring.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_io_uring_register,
+            runtime.as_raw_fd() as libc::c_long,
+            (io_uring_register_op::IORING_REGISTER_BUFFERS as u32) as libc::c_long,
+            bufs.as_ptr() as libc::c_long,
+            bufs.len() as libc::c_long,
+        )
+    };
+    if ret >= 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn unregister_buffers(runtime: &Runtime) -> io::Result<()> {
+    if !runtime.driver_type().is_iouring() {
+        return Err(unsupported());
+    }
+    // SAFETY: `IORING_UNREGISTER_BUFFERS` takes a null pointer and zero count.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_io_uring_register,
+            runtime.as_raw_fd() as libc::c_long,
+            (io_uring_register_op::IORING_UNREGISTER_BUFFERS as u32) as libc::c_long,
+            0 as libc::c_long,
+            0 as libc::c_long,
+        )
+    };
+    if ret >= 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 impl FixedRegion {
@@ -120,7 +177,7 @@ impl FixedRegion {
         if bytes == 0 {
             return Ok(None);
         }
-        let Some(ring) = Runtime::with_current(|runtime| {
+        let Some((thread, fd)) = Runtime::with_current(|runtime| {
             runtime
                 .driver_type()
                 .is_iouring()
@@ -128,6 +185,7 @@ impl FixedRegion {
         }) else {
             return Ok(None);
         };
+        let identity = Identity::of(fd)?;
         // SAFETY: `sysconf` reads a constant of the system.
         let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
             .expect("the page size is positive");
@@ -156,14 +214,14 @@ impl FixedRegion {
             len,
             registered: AtomicBool::new(false),
         });
+        let iov = [libc::iovec {
+            iov_base: mapping.base.as_ptr().cast(),
+            iov_len: len,
+        }];
         Runtime::with_current(|runtime| {
             // SAFETY: the mapping is unmapped only once nothing holds it
             // registered (`Mapping::registered`).
-            unsafe {
-                runtime.register_buffers(&[std::io::IoSliceMut::new(
-                    std::slice::from_raw_parts_mut(mapping.base.as_ptr(), len),
-                )])
-            }
+            unsafe { register_buffers(runtime, &iov) }
         })
         .map_err(|error| {
             io::Error::new(
@@ -180,7 +238,7 @@ impl FixedRegion {
             allocator: RefCell::new(Allocator::new(units)),
             freed,
             free,
-            ring,
+            ring: (thread, fd, identity),
             vectored: false,
         };
         region.vectored = probe_vectored(&region).await?;
@@ -290,9 +348,10 @@ impl FixedRegion {
 
     /// Whether the current runtime is the ring the region is registered on.
     fn is_current_ring(&self) -> bool {
-        let (thread, fd) = self.0.ring;
+        let (thread, fd, identity) = self.0.ring;
         thread == std::thread::current().id()
             && Runtime::try_with_current(|runtime| runtime.as_raw_fd() == fd).unwrap_or(false)
+            && Identity::of(fd).is_ok_and(|now| now == identity)
     }
 
     /// Whether `slice` lies in the region whole.
@@ -322,10 +381,11 @@ impl fmt::Debug for FixedRegion {
 
 impl Drop for Region {
     fn drop(&mut self) {
-        let (thread, fd) = self.ring;
+        let (thread, fd, identity) = self.ring;
         let unregistered = thread == std::thread::current().id()
+            && Identity::of(fd).is_ok_and(|now| now == identity)
             && Runtime::try_with_current(|runtime| {
-                runtime.as_raw_fd() == fd && runtime.unregister_buffers().is_ok()
+                runtime.as_raw_fd() == fd && unregister_buffers(runtime).is_ok()
             })
             .unwrap_or(false);
         // Outside its ring's runtime the ring may still hold the mapping
@@ -371,7 +431,266 @@ async fn probe_vectored(region: &Region) -> io::Result<bool> {
     Ok(!matches!(res, Err(e) if e.raw_os_error() == Some(libc::EINVAL)))
 }
 
-/// Bytes of a region to fill: initialized up to [`len`](IoBuf::buf_len),
+/// Zerocopy send from a registered buffer (`IORING_OP_SEND_ZC` with
+/// `IORING_RECVSEND_FIXED_BUF`).
+struct SendZcFixed<T: IoBuf, S> {
+    fd: S,
+    buffer: T,
+    buf_index: u16,
+    flags: SendFlags,
+    res: Option<BufResult<usize, Extra>>,
+}
+
+impl<T: IoBuf, S> SendZcFixed<T, S> {
+    fn new(fd: S, buffer: T, buf_index: u16, flags: SendFlags) -> Self {
+        Self {
+            fd,
+            buffer,
+            buf_index,
+            flags,
+            res: None,
+        }
+    }
+}
+
+impl<T: IoBuf, S> IntoInner for SendZcFixed<T, S> {
+    type Inner = T;
+
+    fn into_inner(self) -> T {
+        self.buffer
+    }
+}
+
+// SAFETY: `self.buffer` is owned by the operation until completion, and its
+// slice lies in the registered buffer `self.buf_index`.
+unsafe impl<T: IoBuf, S: AsFd> IourOpCode for SendZcFixed<T, S> {
+    type Control = ();
+
+    fn create_entry(&mut self, (): &mut ()) -> OpEntry {
+        let slice = self.buffer.as_init();
+        opcode::SendZc::new(
+            Fd(self.fd.as_fd().as_raw_fd()),
+            slice.as_ptr(),
+            u32::try_from(slice.len()).unwrap_or(u32::MAX),
+        )
+        .buf_index(Some(self.buf_index))
+        .flags(self.flags.bits() as _)
+        .build()
+        .into()
+    }
+
+    fn create_entry_fallback(&mut self, (): &mut ()) -> OpEntry {
+        let slice = self.buffer.as_init();
+        opcode::Send::new(
+            Fd(self.fd.as_fd().as_raw_fd()),
+            slice.as_ptr(),
+            u32::try_from(slice.len()).unwrap_or(u32::MAX),
+        )
+        .flags(self.flags.bits() as _)
+        .build()
+        .into()
+    }
+
+    unsafe fn push_multishot(&mut self, (): &mut (), res: io::Result<usize>, extra: Extra) {
+        self.res.replace(BufResult(res, extra));
+    }
+
+    fn pop_multishot(&mut self, (): &mut ()) -> Option<BufResult<usize, Extra>> {
+        self.res.take()
+    }
+}
+
+// SAFETY: the operation fails before submitting anything on the polling driver.
+unsafe impl<T: IoBuf, S: AsFd> PollOpCode for SendZcFixed<T, S> {
+    type Control = ();
+
+    fn pre_submit(&mut self, (): &mut ()) -> io::Result<Decision> {
+        Err(unsupported())
+    }
+
+    fn operate(&mut self, (): &mut ()) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(unsupported()))
+    }
+}
+
+struct SendVectoredControl {
+    msg: libc::msghdr,
+    slices: Vec<libc::iovec>,
+}
+
+impl Default for SendVectoredControl {
+    fn default() -> Self {
+        Self {
+            // SAFETY: an all-zero `msghdr` has null pointers and zero lengths.
+            msg: unsafe { std::mem::zeroed() },
+            slices: Vec::new(),
+        }
+    }
+}
+
+/// Vectored zerocopy send from a registered buffer (`IORING_OP_SENDMSG_ZC`
+/// with `IORING_RECVSEND_FIXED_BUF`).
+struct SendVectoredZcFixed<T: IoVectoredBuf, S> {
+    fd: S,
+    buffer: T,
+    buf_index: u16,
+    flags: SendFlags,
+    res: Option<BufResult<usize, Extra>>,
+}
+
+impl<T: IoVectoredBuf, S> SendVectoredZcFixed<T, S> {
+    fn new(fd: S, buffer: T, buf_index: u16, flags: SendFlags) -> Self {
+        Self {
+            fd,
+            buffer,
+            buf_index,
+            flags,
+            res: None,
+        }
+    }
+}
+
+impl<T: IoVectoredBuf, S> IntoInner for SendVectoredZcFixed<T, S> {
+    type Inner = T;
+
+    fn into_inner(self) -> T {
+        self.buffer
+    }
+}
+
+// SAFETY: `control.msg` and `control.slices` live in the pinned `Carrier` for
+// the lifetime of the operation, and every slice lies in `self.buffer`.
+unsafe impl<T: IoVectoredBuf, S: AsFd> IourOpCode for SendVectoredZcFixed<T, S> {
+    type Control = SendVectoredControl;
+
+    unsafe fn init(&mut self, ctrl: &mut Self::Control) {
+        ctrl.slices.clear();
+        ctrl.slices
+            .extend(self.buffer.iter_slice().map(|slice| libc::iovec {
+                iov_base: slice.as_ptr().cast_mut().cast(),
+                iov_len: slice.len(),
+            }));
+        ctrl.msg.msg_iov = ctrl.slices.as_mut_ptr();
+        ctrl.msg.msg_iovlen = ctrl.slices.len() as _;
+    }
+
+    fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {
+        opcode::SendMsgZc::new(Fd(self.fd.as_fd().as_raw_fd()), &raw const control.msg)
+            .buf_index(Some(self.buf_index))
+            .flags(self.flags.bits() as _)
+            .build()
+            .into()
+    }
+
+    fn create_entry_fallback(&mut self, control: &mut Self::Control) -> OpEntry {
+        opcode::SendMsg::new(Fd(self.fd.as_fd().as_raw_fd()), &raw const control.msg)
+            .flags(self.flags.bits() as _)
+            .build()
+            .into()
+    }
+
+    unsafe fn push_multishot(
+        &mut self,
+        _: &mut Self::Control,
+        res: io::Result<usize>,
+        extra: Extra,
+    ) {
+        self.res.replace(BufResult(res, extra));
+    }
+
+    fn pop_multishot(&mut self, _: &mut Self::Control) -> Option<BufResult<usize, Extra>> {
+        self.res.take()
+    }
+}
+
+// SAFETY: the operation fails before submitting anything on the polling driver.
+unsafe impl<T: IoVectoredBuf, S: AsFd> PollOpCode for SendVectoredZcFixed<T, S> {
+    type Control = ();
+
+    fn pre_submit(&mut self, (): &mut ()) -> io::Result<Decision> {
+        Err(unsupported())
+    }
+
+    fn operate(&mut self, (): &mut ()) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(unsupported()))
+    }
+}
+
+/// Positioned file read into a registered buffer (`IORING_OP_READ_FIXED`).
+struct ReadFixedAt<T: IoBufMut, S> {
+    fd: S,
+    offset: u64,
+    buffer: T,
+    buf_index: u16,
+}
+
+impl<T: IoBufMut, S> ReadFixedAt<T, S> {
+    fn new(fd: S, offset: u64, buffer: T, buf_index: u16) -> Self {
+        Self {
+            fd,
+            offset,
+            buffer,
+            buf_index,
+        }
+    }
+}
+
+impl<T: IoBufMut, S> IntoInner for ReadFixedAt<T, S> {
+    type Inner = T;
+
+    fn into_inner(self) -> T {
+        self.buffer
+    }
+}
+
+// SAFETY: `self.buffer` is owned by the operation until completion, and its
+// slice lies in the registered buffer `self.buf_index`.
+unsafe impl<T: IoBufMut, S: AsFd> IourOpCode for ReadFixedAt<T, S> {
+    type Control = ();
+
+    fn create_entry(&mut self, (): &mut ()) -> OpEntry {
+        // SAFETY: the kernel only writes initialized bytes, and `Tail` exposes
+        // only the unfilled suffix of the buffer.
+        let slice = unsafe { self.buffer.as_uninit() };
+        opcode::ReadFixed::new(
+            Fd(self.fd.as_fd().as_raw_fd()),
+            slice.as_mut_ptr().cast(),
+            u32::try_from(slice.len()).unwrap_or(u32::MAX),
+            self.buf_index,
+        )
+        .offset(self.offset)
+        .build()
+        .into()
+    }
+
+    fn create_entry_fallback(&mut self, (): &mut ()) -> OpEntry {
+        // SAFETY: as in `create_entry`.
+        let slice = unsafe { self.buffer.as_uninit() };
+        opcode::Read::new(
+            Fd(self.fd.as_fd().as_raw_fd()),
+            slice.as_mut_ptr().cast(),
+            u32::try_from(slice.len()).unwrap_or(u32::MAX),
+        )
+        .offset(self.offset)
+        .build()
+        .into()
+    }
+}
+
+// SAFETY: the operation fails before submitting anything on the polling driver.
+unsafe impl<T: IoBufMut, S: AsFd> PollOpCode for ReadFixedAt<T, S> {
+    type Control = ();
+
+    fn pre_submit(&mut self, (): &mut ()) -> io::Result<Decision> {
+        Err(unsupported())
+    }
+
+    fn operate(&mut self, (): &mut ()) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(unsupported()))
+    }
+}
+
+/// Bytes of a region to fill: initialized up to [`len`](crate::IoBufExt::buf_len),
 /// with room up to its capacity. [`freeze`](Self::freeze) turns it into
 /// [`Bytes`]; dropping it gives its span back.
 pub struct FixedBufMut {
@@ -462,7 +781,7 @@ impl SetLen for FixedBufMut {
 }
 
 impl IoBufMut for FixedBufMut {
-    fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
+    unsafe fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
         self.full()
     }
 }
@@ -501,7 +820,7 @@ impl SetLen for Tail {
 }
 
 impl IoBufMut for Tail {
-    fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
+    unsafe fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
         let from = self.from;
         &mut self.buf.full()[from..]
     }

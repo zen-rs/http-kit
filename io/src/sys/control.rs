@@ -481,7 +481,7 @@ impl IoBuf for ControlBuf {
 }
 
 impl IoBufMut for ControlBuf {
-    fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
+    unsafe fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
         &mut self.bytes
     }
 }

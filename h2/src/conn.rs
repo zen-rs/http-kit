@@ -24,8 +24,8 @@ use futures_lite::future::or;
 use http::HeaderMap;
 use http_kit::{Body, BodyFrame, PipeOffer};
 use http_kit_io::{
-    BufResult, IntoInner as _, IoBuf as _, ReadOwned, Received, SendFile, SpliceRead, SpliceWrite,
-    Timer, Write,
+    BufResult, IntoInner as _, IoBufExt as _, ReadOwned, Received, SendFile, SpliceRead,
+    SpliceWrite, Timer, Write,
 };
 
 #[cfg(all(feature = "pipe", any(target_os = "linux", target_os = "android")))]

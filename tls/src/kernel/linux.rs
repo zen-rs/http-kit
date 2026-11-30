@@ -33,8 +33,8 @@ use std::{
 };
 
 use http_kit_io::{
-    BufResult, IoBuf, IoBufMut, IoVectoredBuf, Read, ReadAhead, SendFile, SpliceRead, SpliceWrite,
-    Write, WriteControl,
+    BufResult, IoBuf, IoBufExt as _, IoBufMut, IoVectoredBuf, Read, ReadAhead, SendFile,
+    SpliceRead, SpliceWrite, Write, WriteControl,
     splice::{FilledPipe, Pipe, Spliced},
 };
 use ktls_sys::bindings as uapi;
@@ -483,11 +483,17 @@ impl<R, D: Side> Reader<R, D> {
 
 impl<R: Read + AsFd, D: Side> Reader<R, D> {
     pub(crate) async fn read<B: IoBufMut>(&mut self, mut buf: B) -> BufResult<usize, B> {
-        if buf.as_uninit().is_empty() {
+        // SAFETY: only the slice length is checked; no byte is written.
+        if unsafe { buf.as_uninit() }.is_empty() {
             return BufResult(Ok(0), buf);
         }
         if self.carried_read < self.carried.len() {
-            let n = copy_into(buf.as_uninit(), &self.carried[self.carried_read..]);
+            // SAFETY: `copy_into` writes initialized bytes from `0..n` and
+            // `set_len(n)` updates the initialized length immediately below.
+            let n = copy_into(
+                unsafe { buf.as_uninit() },
+                &self.carried[self.carried_read..],
+            );
             self.carried_read += n;
             if self.carried_read == self.carried.len() {
                 self.carried = Vec::new();
