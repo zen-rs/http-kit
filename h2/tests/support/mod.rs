@@ -47,6 +47,7 @@ pub struct TestPki {
 }
 
 pub fn pki() -> TestPki {
+    #[allow(deprecated)] // rustls 0.23.48 deprecated ring::default_provider in favor of aws-lc-rs
     let provider = Arc::new(ring::default_provider());
 
     let ca_key = KeyPair::generate().expect("generate CA key");
