@@ -744,7 +744,7 @@ impl Conn {
                 .ok();
         }
         if let Some(h3) = self.h3.as_mut() {
-            h3.remove_stream(id);
+            h3.remove_stream(&mut self.quic, id);
         }
         if let Some(recv) = stream.recv {
             // A frame the consumer has not taken yet is moot now.
@@ -823,7 +823,7 @@ impl Conn {
         }
         self.streams.remove(&id);
         if let Some(h3) = self.h3.as_mut() {
-            h3.remove_stream(id);
+            h3.remove_stream(&mut self.quic, id);
         }
         self.unacknowledged.push(id);
     }

@@ -162,6 +162,9 @@ pub(crate) struct H3Connection {
     bidi_streams: HashMap<u64, BidiStream>,
     /// Streams handed over to WebTransport; skipped by HTTP/3 polling.
     wt_streams: HashSet<u64>,
+    /// Bidirectional streams discarded locally before the peer's read half
+    /// finished; remaining bytes are drained and ignored instead of re-parsed.
+    discarded_streams: HashSet<u64>,
     /// Buffered outgoing bytes for control/header frames that could not be
     /// accepted in a single `stream_send`.
     pending_writes: HashMap<u64, (Bytes, bool)>,
@@ -198,6 +201,7 @@ impl H3Connection {
             uni_streams: HashMap::new(),
             bidi_streams: HashMap::new(),
             wt_streams: HashSet::new(),
+            discarded_streams: HashSet::new(),
             pending_writes: HashMap::new(),
             pending_events: VecDeque::new(),
         };
@@ -502,6 +506,10 @@ impl H3Connection {
             }
             return Ok(take);
         }
+        if stream.fin {
+            close_h3(quic, WireErrorCode::FrameError, b"truncated DATA frame");
+            return Err(h3::Error::FrameError);
+        }
         // Read directly from QUIC into `out`.
         let start = out.len();
         out.resize(start + want, 0);
@@ -520,10 +528,15 @@ impl H3Connection {
                     stream.state = BidiState::Frame(FrameParse::Type);
                     stream.data_emitted = false;
                 }
+                if read == 0 {
+                    stream.data_emitted = false;
+                    return Err(h3::Error::Done);
+                }
                 Ok(read)
             }
             Err(quiche::Error::Done) => {
                 out.truncate(start);
+                stream.data_emitted = false;
                 Err(h3::Error::Done)
             }
             Err(error) => {
@@ -533,10 +546,17 @@ impl H3Connection {
         }
     }
 
-    /// Forgets HTTP/3 parser state for a finished/failed bidirectional stream.
-    pub(crate) fn remove_stream(&mut self, stream_id: u64) {
-        self.bidi_streams.remove(&stream_id);
+    /// Forgets HTTP/3 parser state for a finished/failed bidirectional stream,
+    /// draining any already-buffered bytes so `quic.readable()` does not
+    /// re-introduce the stream as a fresh request/response stream.
+    pub(crate) fn remove_stream(&mut self, quic: &mut quiche::Connection, stream_id: u64) {
+        let was_fin = self.bidi_streams.remove(&stream_id).is_some_and(|s| s.fin);
         self.pending_writes.remove(&stream_id);
+        if was_fin || drain_discarded(quic, stream_id) {
+            self.discarded_streams.remove(&stream_id);
+        } else {
+            self.discarded_streams.insert(stream_id);
+        }
     }
 
     /// Polls the next HTTP/3 or WebTransport-classification event from `quic`.
@@ -566,6 +586,12 @@ impl H3Connection {
             .collect();
 
         for stream_id in readable {
+            if self.discarded_streams.contains(&stream_id) {
+                if drain_discarded(quic, stream_id) {
+                    self.discarded_streams.remove(&stream_id);
+                }
+                continue;
+            }
             if is_uni(stream_id) {
                 self.poll_uni_stream(quic, stream_id)?;
             } else {
@@ -587,7 +613,7 @@ impl H3Connection {
             .map(|(&id, _)| id)
             .collect();
         for stream_id in buffered_ids {
-            self.advance_bidi(quic, stream_id)?;
+            self.poll_bidi_stream(quic, stream_id)?;
             if let Some(event) = self.pending_events.pop_front() {
                 return Ok(event);
             }
@@ -602,124 +628,129 @@ impl H3Connection {
         stream_id: u64,
     ) -> Result<(), h3::Error> {
         // Only peer-initiated unidirectional streams can be read.
-        let stream = self
-            .uni_streams
+        self.uni_streams
             .entry(stream_id)
             .or_insert_with(|| UniStream {
                 buf: BytesMut::new(),
                 state: UniState::StreamType,
                 fin: false,
             });
-        read_into(quic, stream_id, &mut stream.buf, &mut stream.fin)?;
 
         loop {
             let Some(stream) = self.uni_streams.get_mut(&stream_id) else {
                 return Ok(());
             };
             match &mut stream.state {
-                UniState::StreamType => match decode_varint(&stream.buf) {
-                    Ok((ty, n)) => {
-                        stream.buf.advance(n);
-                        match ty {
-                            UNI_STREAM_CONTROL => {
-                                if self.peer_control_stream_id.is_some() {
-                                    close_h3(
-                                        quic,
-                                        WireErrorCode::StreamCreationError,
-                                        b"duplicate control stream",
-                                    );
+                UniState::StreamType => {
+                    read_varint_into(quic, stream_id, &mut stream.buf, &mut stream.fin)?;
+                    match decode_varint(&stream.buf) {
+                        Ok((ty, n)) => {
+                            stream.buf.advance(n);
+                            match ty {
+                                UNI_STREAM_CONTROL => {
+                                    if self.peer_control_stream_id.is_some() {
+                                        close_h3(
+                                            quic,
+                                            WireErrorCode::StreamCreationError,
+                                            b"duplicate control stream",
+                                        );
+                                        return Err(h3::Error::StreamCreationError);
+                                    }
+                                    self.peer_control_stream_id = Some(stream_id);
+                                    stream.state = UniState::Control {
+                                        settings_received: false,
+                                        frame: FrameParse::Type,
+                                    };
+                                }
+                                UNI_STREAM_QPACK_ENCODER => {
+                                    if self.peer_qpack_encoder_id.is_some() {
+                                        close_h3(
+                                            quic,
+                                            WireErrorCode::StreamCreationError,
+                                            b"duplicate QPACK encoder stream",
+                                        );
+                                        return Err(h3::Error::StreamCreationError);
+                                    }
+                                    self.peer_qpack_encoder_id = Some(stream_id);
+                                    stream.state = UniState::Qpack;
+                                }
+                                UNI_STREAM_QPACK_DECODER => {
+                                    if self.peer_qpack_decoder_id.is_some() {
+                                        close_h3(
+                                            quic,
+                                            WireErrorCode::StreamCreationError,
+                                            b"duplicate QPACK decoder stream",
+                                        );
+                                        return Err(h3::Error::StreamCreationError);
+                                    }
+                                    self.peer_qpack_decoder_id = Some(stream_id);
+                                    stream.state = UniState::Qpack;
+                                }
+                                UNI_STREAM_PUSH => {
+                                    let code = if self.is_server {
+                                        WireErrorCode::StreamCreationError
+                                    } else {
+                                        WireErrorCode::IdError
+                                    };
+                                    close_h3(quic, code, b"unexpected push stream");
                                     return Err(h3::Error::StreamCreationError);
                                 }
-                                self.peer_control_stream_id = Some(stream_id);
-                                stream.state = UniState::Control {
-                                    settings_received: false,
-                                    frame: FrameParse::Type,
-                                };
-                            }
-                            UNI_STREAM_QPACK_ENCODER => {
-                                if self.peer_qpack_encoder_id.is_some() {
-                                    close_h3(
-                                        quic,
-                                        WireErrorCode::StreamCreationError,
-                                        b"duplicate QPACK encoder stream",
-                                    );
-                                    return Err(h3::Error::StreamCreationError);
+                                WEBTRANSPORT_UNI_STREAM_TYPE => {
+                                    stream.state = UniState::WtSessionId;
                                 }
-                                self.peer_qpack_encoder_id = Some(stream_id);
-                                stream.state = UniState::Qpack;
-                            }
-                            UNI_STREAM_QPACK_DECODER => {
-                                if self.peer_qpack_decoder_id.is_some() {
-                                    close_h3(
-                                        quic,
-                                        WireErrorCode::StreamCreationError,
-                                        b"duplicate QPACK decoder stream",
-                                    );
-                                    return Err(h3::Error::StreamCreationError);
+                                _ => {
+                                    stream.state = UniState::Drain;
                                 }
-                                self.peer_qpack_decoder_id = Some(stream_id);
-                                stream.state = UniState::Qpack;
-                            }
-                            UNI_STREAM_PUSH => {
-                                let code = if self.is_server {
-                                    WireErrorCode::StreamCreationError
-                                } else {
-                                    WireErrorCode::IdError
-                                };
-                                close_h3(quic, code, b"unexpected push stream");
-                                return Err(h3::Error::StreamCreationError);
-                            }
-                            WEBTRANSPORT_UNI_STREAM_TYPE => {
-                                stream.state = UniState::WtSessionId;
-                            }
-                            _ => {
-                                stream.state = UniState::Drain;
                             }
                         }
-                    }
-                    Err(WireError::UnexpectedEof) => {
-                        if stream.fin {
-                            self.uni_streams.remove(&stream_id);
+                        Err(WireError::UnexpectedEof) => {
+                            if stream.fin {
+                                self.uni_streams.remove(&stream_id);
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
+                        Err(_) => {
+                            close_h3(quic, WireErrorCode::FrameError, b"bad uni stream type");
+                            return Err(h3::Error::FrameError);
+                        }
                     }
-                    Err(_) => {
-                        close_h3(quic, WireErrorCode::FrameError, b"bad uni stream type");
-                        return Err(h3::Error::FrameError);
-                    }
-                },
-                UniState::WtSessionId => match decode_varint(&stream.buf) {
-                    Ok((session_id, n)) => {
-                        stream.buf.advance(n);
-                        let taken = self.uni_streams.remove(&stream_id).expect("present");
-                        self.wt_streams.insert(stream_id);
-                        self.pending_events.push_back((
-                            stream_id,
-                            H3Event::WtUniStream {
-                                session_id,
-                                initial: taken.buf.freeze(),
-                                fin: taken.fin,
-                            },
-                        ));
-                        return Ok(());
-                    }
-                    Err(WireError::UnexpectedEof) => {
-                        if stream.fin {
-                            let _ = quic.stream_shutdown(
+                }
+                UniState::WtSessionId => {
+                    read_varint_into(quic, stream_id, &mut stream.buf, &mut stream.fin)?;
+                    match decode_varint(&stream.buf) {
+                        Ok((session_id, n)) => {
+                            stream.buf.advance(n);
+                            let taken = self.uni_streams.remove(&stream_id).expect("present");
+                            self.wt_streams.insert(stream_id);
+                            self.pending_events.push_back((
                                 stream_id,
-                                Shutdown::Read,
-                                WireErrorCode::FrameError as u64,
-                            );
-                            self.uni_streams.remove(&stream_id);
+                                H3Event::WtUniStream {
+                                    session_id,
+                                    initial: taken.buf.freeze(),
+                                    fin: taken.fin,
+                                },
+                            ));
+                            return Ok(());
                         }
-                        return Ok(());
+                        Err(WireError::UnexpectedEof) => {
+                            if stream.fin {
+                                let _ = quic.stream_shutdown(
+                                    stream_id,
+                                    Shutdown::Read,
+                                    WireErrorCode::FrameError as u64,
+                                );
+                                self.uni_streams.remove(&stream_id);
+                            }
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            close_h3(quic, WireErrorCode::FrameError, b"bad WT uni session id");
+                            return Err(h3::Error::FrameError);
+                        }
                     }
-                    Err(_) => {
-                        close_h3(quic, WireErrorCode::FrameError, b"bad WT uni session id");
-                        return Err(h3::Error::FrameError);
-                    }
-                },
+                }
                 UniState::Qpack => {
+                    read_into(quic, stream_id, &mut stream.buf, &mut stream.fin)?;
                     stream.buf.clear();
                     if stream.fin {
                         close_h3(
@@ -732,6 +763,7 @@ impl H3Connection {
                     return Ok(());
                 }
                 UniState::Drain => {
+                    read_into(quic, stream_id, &mut stream.buf, &mut stream.fin)?;
                     stream.buf.clear();
                     if stream.fin {
                         self.uni_streams.remove(&stream_id);
@@ -742,6 +774,7 @@ impl H3Connection {
                     settings_received,
                     frame,
                 } => {
+                    read_into(quic, stream_id, &mut stream.buf, &mut stream.fin)?;
                     if stream.fin && stream.buf.is_empty() {
                         close_h3(
                             quic,
@@ -830,8 +863,8 @@ impl H3Connection {
             }
             return Ok(());
         }
-        match read_into(quic, stream_id, &mut stream.buf, &mut stream.fin) {
-            Ok(()) => self.advance_bidi(quic, stream_id),
+        match self.advance_bidi(quic, stream_id) {
+            Ok(()) => Ok(()),
             Err(h3::Error::TransportError(quiche::Error::StreamReset(code))) => {
                 self.bidi_streams.remove(&stream_id);
                 self.pending_writes.remove(&stream_id);
@@ -853,82 +886,20 @@ impl H3Connection {
                 return Ok(());
             };
             match &mut stream.state {
-                BidiState::InitialFrameType => match decode_varint(&stream.buf) {
-                    Ok((ty, n)) => {
-                        stream.buf.advance(n);
-                        if ty == WEBTRANSPORT_BI_STREAM_FRAME_TYPE {
-                            stream.state = BidiState::WtSessionId;
-                        } else {
-                            stream.state = BidiState::Frame(FrameParse::Length { frame_type: ty });
-                        }
-                    }
-                    Err(WireError::UnexpectedEof) => {
-                        if stream.fin && !stream.fin_emitted {
-                            stream.fin_emitted = true;
-                            self.pending_events
-                                .push_back((stream_id, H3Event::Finished));
-                        }
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        close_h3(quic, WireErrorCode::FrameError, b"bad frame type");
-                        return Err(h3::Error::FrameError);
-                    }
-                },
-                BidiState::WtSessionId => match decode_varint(&stream.buf) {
-                    Ok((session_id, n)) => {
-                        stream.buf.advance(n);
-                        let taken = self.bidi_streams.remove(&stream_id).expect("present");
-                        self.wt_streams.insert(stream_id);
-                        self.pending_events.push_back((
-                            stream_id,
-                            H3Event::WtBidiStream {
-                                session_id,
-                                initial: taken.buf.freeze(),
-                                fin: taken.fin,
-                            },
-                        ));
-                        return Ok(());
-                    }
-                    Err(WireError::UnexpectedEof) => {
-                        if stream.fin {
-                            let _ = quic.stream_shutdown(
-                                stream_id,
-                                Shutdown::Read,
-                                WireErrorCode::FrameError as u64,
-                            );
-                            self.bidi_streams.remove(&stream_id);
-                        }
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        close_h3(quic, WireErrorCode::FrameError, b"bad WT bi session id");
-                        return Err(h3::Error::FrameError);
-                    }
-                },
-                BidiState::Data { .. } => {
-                    if !stream.data_emitted {
-                        stream.data_emitted = true;
-                        self.pending_events.push_back((stream_id, H3Event::Data));
-                    }
-                    return Ok(());
-                }
-                BidiState::Frame(parse) => match parse {
-                    FrameParse::Type => match decode_varint(&stream.buf) {
-                        Ok((frame_type, n)) => {
+                BidiState::InitialFrameType => {
+                    read_varint_into(quic, stream_id, &mut stream.buf, &mut stream.fin)?;
+                    match decode_varint(&stream.buf) {
+                        Ok((ty, n)) => {
                             stream.buf.advance(n);
-                            *parse = FrameParse::Length { frame_type };
+                            if ty == WEBTRANSPORT_BI_STREAM_FRAME_TYPE {
+                                stream.state = BidiState::WtSessionId;
+                            } else {
+                                stream.state =
+                                    BidiState::Frame(FrameParse::Length { frame_type: ty });
+                            }
                         }
                         Err(WireError::UnexpectedEof) => {
                             if stream.fin && !stream.fin_emitted {
-                                if !stream.buf.is_empty() {
-                                    close_h3(
-                                        quic,
-                                        WireErrorCode::FrameError,
-                                        b"truncated frame type",
-                                    );
-                                    return Err(h3::Error::FrameError);
-                                }
                                 stream.fin_emitted = true;
                                 self.pending_events
                                     .push_back((stream_id, H3Event::Finished));
@@ -939,9 +910,82 @@ impl H3Connection {
                             close_h3(quic, WireErrorCode::FrameError, b"bad frame type");
                             return Err(h3::Error::FrameError);
                         }
-                    },
+                    }
+                }
+                BidiState::WtSessionId => {
+                    read_varint_into(quic, stream_id, &mut stream.buf, &mut stream.fin)?;
+                    match decode_varint(&stream.buf) {
+                        Ok((session_id, n)) => {
+                            stream.buf.advance(n);
+                            let taken = self.bidi_streams.remove(&stream_id).expect("present");
+                            self.wt_streams.insert(stream_id);
+                            self.pending_events.push_back((
+                                stream_id,
+                                H3Event::WtBidiStream {
+                                    session_id,
+                                    initial: taken.buf.freeze(),
+                                    fin: taken.fin,
+                                },
+                            ));
+                            return Ok(());
+                        }
+                        Err(WireError::UnexpectedEof) => {
+                            if stream.fin {
+                                let _ = quic.stream_shutdown(
+                                    stream_id,
+                                    Shutdown::Read,
+                                    WireErrorCode::FrameError as u64,
+                                );
+                                self.bidi_streams.remove(&stream_id);
+                            }
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            close_h3(quic, WireErrorCode::FrameError, b"bad WT bi session id");
+                            return Err(h3::Error::FrameError);
+                        }
+                    }
+                }
+                BidiState::Data { .. } => {
+                    if !stream.data_emitted {
+                        stream.data_emitted = true;
+                        self.pending_events.push_back((stream_id, H3Event::Data));
+                    }
+                    return Ok(());
+                }
+                BidiState::Frame(parse) => match parse {
+                    FrameParse::Type => {
+                        read_varint_into(quic, stream_id, &mut stream.buf, &mut stream.fin)?;
+                        match decode_varint(&stream.buf) {
+                            Ok((frame_type, n)) => {
+                                stream.buf.advance(n);
+                                *parse = FrameParse::Length { frame_type };
+                            }
+                            Err(WireError::UnexpectedEof) => {
+                                if stream.fin && !stream.fin_emitted {
+                                    if !stream.buf.is_empty() {
+                                        close_h3(
+                                            quic,
+                                            WireErrorCode::FrameError,
+                                            b"truncated frame type",
+                                        );
+                                        return Err(h3::Error::FrameError);
+                                    }
+                                    stream.fin_emitted = true;
+                                    self.pending_events
+                                        .push_back((stream_id, H3Event::Finished));
+                                }
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                close_h3(quic, WireErrorCode::FrameError, b"bad frame type");
+                                return Err(h3::Error::FrameError);
+                            }
+                        }
+                    }
                     FrameParse::Length { frame_type } => {
                         let frame_type = *frame_type;
+                        read_varint_into(quic, stream_id, &mut stream.buf, &mut stream.fin)?;
                         match decode_varint(&stream.buf) {
                             Ok((len, n)) => {
                                 stream.buf.advance(n);
@@ -1010,6 +1054,10 @@ impl H3Connection {
                         let frame_type = *frame_type;
                         let len = *len;
                         if stream.buf.len() < len {
+                            let missing = len - stream.buf.len();
+                            read_upto(quic, stream_id, &mut stream.buf, &mut stream.fin, missing)?;
+                        }
+                        if stream.buf.len() < len {
                             if stream.fin {
                                 close_h3(
                                     quic,
@@ -1051,11 +1099,32 @@ impl H3Connection {
                         return Ok(());
                     }
                     FrameParse::Skip { remaining } => {
-                        let take = usize::try_from(*remaining)
-                            .unwrap_or(usize::MAX)
-                            .min(stream.buf.len());
-                        stream.buf.advance(take);
-                        *remaining -= take as u64;
+                        if !stream.buf.is_empty() {
+                            let take = usize::try_from(*remaining)
+                                .unwrap_or(usize::MAX)
+                                .min(stream.buf.len());
+                            stream.buf.advance(take);
+                            *remaining -= take as u64;
+                        }
+                        while *remaining > 0 && !stream.fin {
+                            let want = usize::try_from(*remaining)
+                                .unwrap_or(PARSE_CHUNK)
+                                .min(PARSE_CHUNK);
+                            let mut scratch = [0u8; PARSE_CHUNK];
+                            match quic.stream_recv(stream_id, &mut scratch[..want]) {
+                                Ok((n, is_fin)) => {
+                                    *remaining -= n as u64;
+                                    if is_fin {
+                                        stream.fin = true;
+                                    }
+                                    if n == 0 {
+                                        break;
+                                    }
+                                }
+                                Err(quiche::Error::Done) => break,
+                                Err(error) => return Err(h3::Error::TransportError(error)),
+                            }
+                        }
                         if *remaining == 0 {
                             *parse = FrameParse::Type;
                         } else {
@@ -1279,32 +1348,77 @@ fn parse_control_step(
     }
 }
 
+fn read_upto(
+    quic: &mut quiche::Connection,
+    stream_id: u64,
+    buf: &mut BytesMut,
+    fin: &mut bool,
+    mut want: usize,
+) -> Result<(), h3::Error> {
+    if *fin || want == 0 {
+        return Ok(());
+    }
+    let mut scratch = [0u8; PARSE_CHUNK];
+    while want > 0 {
+        let cap = want.min(scratch.len());
+        match quic.stream_recv(stream_id, &mut scratch[..cap]) {
+            Ok((n, is_fin)) => {
+                if n > 0 {
+                    buf.extend_from_slice(&scratch[..n]);
+                    want -= n;
+                }
+                if is_fin {
+                    *fin = true;
+                    return Ok(());
+                }
+                if n < cap {
+                    return Ok(());
+                }
+            }
+            Err(quiche::Error::Done) => return Ok(()),
+            Err(error) => return Err(h3::Error::TransportError(error)),
+        }
+    }
+    Ok(())
+}
+
+/// Reads just enough bytes from `quic` into `buf` to complete one QUIC varint,
+/// leaving any following frame payload untouched in the QUIC receive buffer.
+fn read_varint_into(
+    quic: &mut quiche::Connection,
+    stream_id: u64,
+    buf: &mut BytesMut,
+    fin: &mut bool,
+) -> Result<(), h3::Error> {
+    if buf.is_empty() {
+        read_upto(quic, stream_id, buf, fin, 1)?;
+    }
+    if let Some(&first) = buf.first() {
+        let width = 1usize << (first >> 6);
+        if buf.len() < width {
+            read_upto(quic, stream_id, buf, fin, width - buf.len())?;
+        }
+    }
+    Ok(())
+}
+
 fn read_into(
     quic: &mut quiche::Connection,
     stream_id: u64,
     buf: &mut BytesMut,
     fin: &mut bool,
 ) -> Result<(), h3::Error> {
-    if *fin {
-        return Ok(());
-    }
+    read_upto(quic, stream_id, buf, fin, PARSE_CHUNK)
+}
+
+fn drain_discarded(quic: &mut quiche::Connection, stream_id: u64) -> bool {
     let mut scratch = [0u8; PARSE_CHUNK];
     loop {
         match quic.stream_recv(stream_id, &mut scratch) {
-            Ok((n, is_fin)) => {
-                if n > 0 {
-                    buf.extend_from_slice(&scratch[..n]);
-                }
-                if is_fin {
-                    *fin = true;
-                    return Ok(());
-                }
-                if n < scratch.len() {
-                    return Ok(());
-                }
-            }
-            Err(quiche::Error::Done) => return Ok(()),
-            Err(error) => return Err(h3::Error::TransportError(error)),
+            Ok((_, true)) => return true,
+            Ok((0, false)) | Err(quiche::Error::Done) => return quic.stream_finished(stream_id),
+            Ok((_, false)) => {}
+            Err(_) => return true,
         }
     }
 }

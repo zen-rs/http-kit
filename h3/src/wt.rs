@@ -1637,7 +1637,7 @@ impl WtConnState {
             }
         }
         if let Some(h3_ref) = h3 {
-            h3_ref.remove_stream(session_id);
+            h3_ref.remove_stream(quic, session_id);
         }
         // Finish our send side of the Extended CONNECT stream so QUIC can
         // collect the stream cleanly (draft-ietf-webtrans-http3 §5).

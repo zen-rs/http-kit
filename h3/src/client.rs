@@ -869,7 +869,7 @@ fn headers(
             let _ = wt_open.try_send(Err(WtError::Rejected(status)));
             conn.streams.remove(&id);
             if let Some(h3) = conn.h3.as_mut() {
-                h3.remove_stream(id);
+                h3.remove_stream(&mut conn.quic, id);
             }
         }
         return;
