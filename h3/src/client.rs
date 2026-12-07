@@ -22,7 +22,7 @@ use std::{
 use async_channel::{Receiver, Sender};
 use futures_lite::Stream as _;
 use http::{Method, StatusCode};
-use http_kit::{Body, Deadlines, Request, Response};
+use http_kit::{Body, Deadlines, Request, Response, utils::ByteStr};
 use http_kit_io::{BufResult, DatagramSocket, Timer, datagram::MAX_COALESCED_BYTES};
 use quiche::h3::{self, Header, WireErrorCode};
 
@@ -32,7 +32,9 @@ use crate::{
     config::H3Settings,
     conn::{Bounds, Conn, Outgoing, Recv, Send, Stream, StreamRef, code},
     driver::{Sources, Transmit, peer_error},
-    fields,
+    fields::{self, ConnectProtocol},
+    h3_proto::{H3Connection, H3Event},
+    wt::{IncomingWtStream, WebTransportSession, WtError},
 };
 
 /// A prepared client configuration: TLS context and QUIC settings, built
@@ -92,11 +94,13 @@ impl Client {
             &mut self.quic,
         )?);
         let (send, exchanges) = async_channel::bounded(1);
+        let (wt_tx, wt_rx) = async_channel::unbounded();
         let (mailbox, inbox) = async_channel::unbounded();
         let (ready, handshake) = Readiness::new();
         Ok((
             SendRequest {
                 exchanges: send,
+                wt_opens: wt_tx,
                 handshake,
             },
             Connection {
@@ -105,6 +109,7 @@ impl Client {
                 conn: Conn::new(0, quic, local, peer, self.read_size),
                 h3: self.h3,
                 exchanges,
+                wt_opens: wt_rx,
                 mailbox,
                 inbox,
                 ready,
@@ -160,10 +165,17 @@ impl Drop for Exchange {
     }
 }
 
+/// A pending WebTransport Extended `CONNECT` open request.
+struct WtOpen {
+    parts: http::request::Parts,
+    reply: Sender<Result<(Response, WebTransportSession), WtError>>,
+}
+
 /// Sends requests on a connection.
 #[derive(Clone)]
 pub struct SendRequest {
     exchanges: Sender<Exchange>,
+    wt_opens: Sender<WtOpen>,
     handshake: Handshake,
 }
 
@@ -243,6 +255,38 @@ impl SendRequest {
             .expect("the connection reports before it closes the channel")
     }
 
+    /// Opens a WebTransport session on this HTTP/3 connection using an Extended
+    /// `CONNECT` request (`:protocol = webtransport`).
+    ///
+    /// The request's method is set to `CONNECT` and `:protocol` to
+    /// `"webtransport"` if not already set. Waits for the server's HTTP/3
+    /// `SETTINGS` to confirm WebTransport support before sending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WtError::Unsupported`] if the server did not advertise
+    /// WebTransport support, [`WtError::Rejected`] for a non-2xx response, or
+    /// [`WtError::Connection`] if the connection failed.
+    pub async fn open_webtransport(
+        &self,
+        mut request: Request,
+    ) -> Result<(Response, WebTransportSession), WtError> {
+        *request.method_mut() = Method::CONNECT;
+        request
+            .extensions_mut()
+            .insert(ConnectProtocol(ByteStr::from_static(
+                http_kit::wt::PROTOCOL_WEBTRANSPORT,
+            )));
+        let (parts, _body) = request.into_parts();
+        let (reply, rx) = async_channel::bounded(1);
+        self.wt_opens
+            .try_send(WtOpen { parts, reply })
+            .map_err(|_| WtError::Connection(Error::ConnectionClosed))?;
+        rx.recv()
+            .await
+            .map_err(|_| WtError::Connection(Error::ConnectionClosed))?
+    }
+
     /// Whether the connection has stopped taking requests: it closed, or
     /// the server sent GOAWAY.
     #[must_use]
@@ -259,6 +303,7 @@ pub struct Connection<S, T> {
     conn: Conn,
     h3: H3Settings,
     exchanges: Receiver<Exchange>,
+    wt_opens: Receiver<WtOpen>,
     mailbox: Sender<Command>,
     inbox: Receiver<Command>,
     ready: Readiness,
@@ -377,6 +422,7 @@ impl<S: DatagramSocket, T: Timer> Connection<S, T> {
             mut conn,
             h3: settings,
             exchanges,
+            wt_opens,
             mailbox,
             inbox,
             ready,
@@ -385,30 +431,41 @@ impl<S: DatagramSocket, T: Timer> Connection<S, T> {
         let sleep = pin!(timer.sleep_until(Instant::now()));
         let inbox = pin!(inbox);
         let mut exchanges = pin!(exchanges);
+        let mut wt_opens = pin!(wt_opens);
         let mut sources = Sources::new(recv, sleep, inbox);
         let mut transmit = Transmit::new(socket.max_send_segments(), conn.info.local_addr());
         let mut commands = Vec::new();
         let mut waiting: VecDeque<Queued> = VecDeque::new();
+        let mut wt_waiting: VecDeque<WtOpen> = VecDeque::new();
         let mut accepting = true;
         let mut closing = false;
         let mut dirty = true;
         loop {
             let woken = sources
                 .wait(&mut commands, dirty, |cx| {
+                    if accepting && let Poll::Ready(Some(wt_open)) = wt_opens.as_mut().poll_next(cx)
+                    {
+                        return Some(ClientWake::Wt(wt_open));
+                    }
                     if !accepting || !waiting.is_empty() {
                         return None;
                     }
                     match exchanges.as_mut().poll_next(cx) {
-                        Poll::Ready(exchange) => Some(exchange),
+                        Poll::Ready(Some(exchange)) => Some(ClientWake::Http(exchange)),
+                        Poll::Ready(None) => Some(ClientWake::Closed),
                         Poll::Pending => None,
                     }
                 })
                 .await;
             dirty = false;
             match woken.extra {
-                Some(Some(exchange)) => waiting.extend(Queued::new(exchange)),
-                Some(None) => accepting = false,
+                Some(ClientWake::Http(exchange)) => waiting.extend(Queued::new(exchange)),
+                Some(ClientWake::Wt(wt_open)) => wt_waiting.push_back(wt_open),
+                Some(ClientWake::Closed) => accepting = false,
                 None => {}
+            }
+            while let Ok(wt_open) = wt_opens.try_recv() {
+                wt_waiting.push_back(wt_open);
             }
             if let Some(BufResult(received, mut buf)) = woken.received {
                 match received {
@@ -436,7 +493,7 @@ impl<S: DatagramSocket, T: Timer> Connection<S, T> {
                 sources.rearm_recv(socket.recv_from(buf));
             }
             for command in commands.drain(..) {
-                conn.apply(command);
+                conn.apply(command, &mailbox);
             }
 
             conn.on_timer(Instant::now());
@@ -445,7 +502,7 @@ impl<S: DatagramSocket, T: Timer> Connection<S, T> {
                 ready.report(Ok(()));
             }
             if conn.h3.is_none() && conn.quic.is_established() {
-                match h3::Connection::with_transport(&mut conn.quic, &settings.build()) {
+                match H3Connection::with_transport(&mut conn.quic, settings) {
                     Ok(h3) => conn.h3 = Some(h3),
                     Err(error) => tracing::debug!(%error, "HTTP/3 setup failed"),
                 }
@@ -453,22 +510,43 @@ impl<S: DatagramSocket, T: Timer> Connection<S, T> {
             while let Some(opened) = open_next(&mut conn, &mut waiting, &mailbox) {
                 sources.tasks.extend(opened);
             }
+            open_wt_next(&mut conn, &mut wt_waiting);
             if events(&mut conn, &mailbox) {
                 // GOAWAY: nothing new will be processed.
                 accepting = false;
                 exchanges.close();
+                wt_opens.close();
                 for queued in waiting.drain(..) {
                     queued.refuse(Error::RequestRejected);
+                }
+                for wt_open in wt_waiting.drain(..) {
+                    let _ = wt_open
+                        .reply
+                        .try_send(Err(WtError::Connection(Error::RequestRejected)));
                 }
                 // Sent before the handle closed, and not yet taken.
                 while let Ok(exchange) = exchanges.try_recv() {
                     exchange.refuse(Error::RequestRejected);
                 }
+                while let Ok(wt_open) = wt_opens.try_recv() {
+                    let _ = wt_open
+                        .reply
+                        .try_send(Err(WtError::Connection(Error::RequestRejected)));
+                }
             }
+            open_wt_next(&mut conn, &mut wt_waiting);
+            conn.wt
+                .poll(conn.key, &mailbox, &mut conn.quic, conn.h3.as_mut());
             conn.write_unblocked();
             // Checked on every pass, which also forgets delivered streams.
             let delivered = conn.delivered();
-            if !accepting && waiting.is_empty() && conn.streams.is_empty() && delivered && !closing
+            if !accepting
+                && waiting.is_empty()
+                && wt_waiting.is_empty()
+                && conn.streams.is_empty()
+                && !conn.wt.has_sessions()
+                && delivered
+                && !closing
             {
                 closing = true;
                 conn.quic
@@ -485,9 +563,20 @@ impl<S: DatagramSocket, T: Timer> Connection<S, T> {
                 for queued in waiting.drain(..) {
                     queued.refuse(error.clone());
                 }
+                for wt_open in wt_waiting.drain(..) {
+                    let _ = wt_open
+                        .reply
+                        .try_send(Err(WtError::Connection(error.clone())));
+                }
                 exchanges.close();
+                wt_opens.close();
                 while let Ok(exchange) = exchanges.try_recv() {
                     exchange.refuse(error.clone());
+                }
+                while let Ok(wt_open) = wt_opens.try_recv() {
+                    let _ = wt_open
+                        .reply
+                        .try_send(Err(WtError::Connection(error.clone())));
                 }
                 return outcome;
             }
@@ -540,6 +629,8 @@ fn open_next(
                     },
                     credit: (!queued.fin).then_some(credit),
                     respond: Some(queued.respond.clone()),
+                    wt_open: None,
+                    wt_session: false,
                     unsent,
                     head_request: queued.head,
                     bounds: Bounds {
@@ -569,6 +660,70 @@ fn open_next(
     }
 }
 
+/// What woke the client driver's extra event source.
+enum ClientWake {
+    Http(Exchange),
+    Wt(WtOpen),
+    Closed,
+}
+
+/// Opens queued WebTransport Extended `CONNECT` streams once the server's
+/// HTTP/3 `SETTINGS` have been received.
+fn open_wt_next(conn: &mut Conn, waiting: &mut VecDeque<WtOpen>) {
+    while !waiting.is_empty() {
+        let Some(h3) = conn.h3.as_mut() else {
+            return;
+        };
+        let peer = h3.peer_settings();
+        if !peer.received {
+            return;
+        }
+        if !peer.supports_webtransport() {
+            while let Some(open) = waiting.pop_front() {
+                let _ = open.reply.try_send(Err(WtError::Unsupported));
+            }
+            return;
+        }
+        let open = waiting.front().expect("checked non-empty");
+        let fields = match fields::encode_request(&open.parts, None) {
+            Ok(fields) => fields,
+            Err(error) => {
+                let open = waiting.pop_front().expect("checked non-empty");
+                let _ = open.reply.try_send(Err(WtError::Connection(error)));
+                continue;
+            }
+        };
+        match h3.send_request(&mut conn.quic, &fields, false) {
+            Ok(id) => {
+                let open = waiting.pop_front().expect("checked non-empty");
+                conn.streams.insert(
+                    id,
+                    Stream {
+                        recv: None,
+                        send: Send::WtSession,
+                        credit: None,
+                        respond: None,
+                        wt_open: Some(open.reply),
+                        wt_session: true,
+                        unsent: None,
+                        head_request: false,
+                        bounds: Bounds::default(),
+                    },
+                );
+            }
+            Err(
+                h3::Error::StreamBlocked | h3::Error::TransportError(quiche::Error::StreamLimit),
+            ) => return,
+            Err(error) => {
+                let open = waiting.pop_front().expect("checked non-empty");
+                let _ = open
+                    .reply
+                    .try_send(Err(WtError::Connection(Error::H3(error))));
+            }
+        }
+    }
+}
+
 /// Handles the connection's HTTP/3 events; `true` when the server sent
 /// GOAWAY.
 fn events(conn: &mut Conn, mailbox: &Sender<Command>) -> bool {
@@ -578,30 +733,97 @@ fn events(conn: &mut Conn, mailbox: &Sender<Command>) -> bool {
             Ok(event) => event,
             Err(h3::Error::Done) => break,
             Err(error) => {
-                // quiche has closed the connection with the matching code.
+                // H3Connection has closed the connection with the matching code.
                 tracing::debug!(%error, "HTTP/3 connection error");
                 break;
             }
         };
         match event {
-            h3::Event::Headers { list, more_frames } => {
+            H3Event::Settings => {}
+            H3Event::Headers { list, more_frames } => {
                 headers(conn, mailbox, id, &list, more_frames);
             }
-            h3::Event::Data => conn.on_data(id),
-            h3::Event::Finished => conn.on_finished(id),
-            h3::Event::Reset(reset) => {
-                let error = if reset == code(WireErrorCode::RequestRejected) {
-                    Error::RequestRejected
+            H3Event::Data => {
+                if conn.wt.is_session(id) {
+                    if let Some(h3) = conn.h3.as_mut() {
+                        conn.wt.on_connect_data(&mut conn.quic, h3, id);
+                    }
+                    if !conn.wt.is_session(id) {
+                        conn.streams.remove(&id);
+                    }
                 } else {
-                    Error::StreamReset(reset)
-                };
-                conn.on_reset(id, &error);
+                    conn.on_data(id);
+                }
             }
-            h3::Event::PriorityUpdate => {}
-            h3::Event::GoAway => {
-                tracing::debug!(first_refused = id, "server sent GOAWAY");
-                conn.reject_from(id);
+            H3Event::Finished => {
+                if conn.wt.is_session(id) {
+                    conn.wt
+                        .on_connect_ended(&mut conn.quic, conn.h3.as_mut(), id);
+                    conn.streams.remove(&id);
+                } else {
+                    conn.on_finished(id);
+                }
+            }
+            H3Event::Reset(reset) => {
+                if conn.wt.is_session(id) {
+                    conn.wt
+                        .on_connect_ended(&mut conn.quic, conn.h3.as_mut(), id);
+                    conn.streams.remove(&id);
+                } else {
+                    let error = if reset == code(WireErrorCode::RequestRejected) {
+                        Error::RequestRejected
+                    } else {
+                        Error::StreamReset(reset)
+                    };
+                    conn.on_reset(id, &error);
+                }
+            }
+            H3Event::GoAway(first_refused) => {
+                tracing::debug!(first_refused, "server sent GOAWAY");
+                conn.reject_from(first_refused);
                 goaway = true;
+            }
+            H3Event::WtBidiStream {
+                session_id,
+                initial,
+                fin,
+            } => {
+                if let Some(h3) = conn.h3.as_mut() {
+                    conn.wt.on_incoming_stream(
+                        conn.key,
+                        mailbox,
+                        &mut conn.quic,
+                        h3,
+                        IncomingWtStream {
+                            session_id,
+                            stream_id: id,
+                            bidi: true,
+                            initial,
+                            fin,
+                        },
+                    );
+                }
+            }
+            H3Event::WtUniStream {
+                session_id,
+                initial,
+                fin,
+            } => {
+                if let Some(h3) = conn.h3.as_mut() {
+                    conn.wt.on_incoming_stream(
+                        conn.key,
+                        mailbox,
+                        &mut conn.quic,
+                        h3,
+                        IncomingWtStream {
+                            session_id,
+                            stream_id: id,
+                            bidi: false,
+                            initial,
+                            fin,
+                        },
+                    );
+                }
             }
         }
     }
@@ -620,6 +842,38 @@ fn headers(
     let Some(stream) = conn.streams.get_mut(&id) else {
         return;
     };
+    if let Some(wt_open) = stream.wt_open.take() {
+        let (parts, _expected) = match fields::decode_response(list) {
+            Ok(decoded) => decoded,
+            Err(malformed) => {
+                let _ = wt_open.try_send(Err(WtError::Connection(Error::Malformed(malformed))));
+                conn.wt.reject_early(id, &mut conn.quic, conn.h3.as_mut());
+                return conn.malformed(id, malformed);
+            }
+        };
+        if parts.status.is_informational() {
+            stream.wt_open = Some(wt_open);
+            return;
+        }
+        if parts.status.is_success() {
+            let session = conn.wt.activate_session(conn.key, id, mailbox, &conn.quic);
+            let _ = wt_open.try_send(Ok((Response::from_parts(parts, Body::empty()), session)));
+            if !more_frames {
+                conn.wt
+                    .on_connect_ended(&mut conn.quic, conn.h3.as_mut(), id);
+                conn.streams.remove(&id);
+            }
+        } else {
+            let status = parts.status;
+            conn.wt.reject_early(id, &mut conn.quic, conn.h3.as_mut());
+            let _ = wt_open.try_send(Err(WtError::Rejected(status)));
+            conn.streams.remove(&id);
+            if let Some(h3) = conn.h3.as_mut() {
+                h3.remove_stream(id);
+            }
+        }
+        return;
+    }
     if stream.respond.is_none() {
         if stream.recv.is_some() {
             conn.on_trailers(id, list, more_frames);

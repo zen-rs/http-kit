@@ -7,9 +7,23 @@ use http::{
     request, response,
     uri::{Authority, PathAndQuery, Scheme},
 };
+use http_kit::utils::ByteStr;
 use quiche::h3::{Header, NameValue as _};
 
 use crate::{Error, Malformed};
+
+/// The `:protocol` pseudo-header carried by an RFC 9220 Extended `CONNECT`
+/// request (such as `"webtransport"`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConnectProtocol(pub ByteStr);
+
+impl ConnectProtocol {
+    /// Returns the protocol token as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// Fields HTTP/3 forbids, because QUIC already does their job
 /// (RFC 9114 §4.2). `TE` is checked separately: `trailers` is allowed.
@@ -51,10 +65,19 @@ pub(crate) fn encode_request(
             .ok_or(Error::MissingAuthority)?
             .as_bytes(),
     };
-    let mut fields = Vec::with_capacity(parts.headers.len() + 5);
+    let mut fields = Vec::with_capacity(parts.headers.len() + 6);
     fields.push(Header::new(b":method", parts.method.as_str().as_bytes()));
     if parts.method == Method::CONNECT {
-        fields.push(Header::new(b":authority", authority));
+        if let Some(protocol) = parts.extensions.get::<ConnectProtocol>() {
+            let scheme = parts.uri.scheme_str().unwrap_or("https");
+            let path = parts.uri.path_and_query().map_or("/", PathAndQuery::as_str);
+            fields.push(Header::new(b":protocol", protocol.as_str().as_bytes()));
+            fields.push(Header::new(b":scheme", scheme.as_bytes()));
+            fields.push(Header::new(b":authority", authority));
+            fields.push(Header::new(b":path", path.as_bytes()));
+        } else {
+            fields.push(Header::new(b":authority", authority));
+        }
     } else {
         let scheme = parts.uri.scheme_str().unwrap_or("https");
         let path = parts.uri.path_and_query().map_or("/", PathAndQuery::as_str);
@@ -163,7 +186,8 @@ impl Regular {
 
 /// A received request head, and the `Content-Length` it declares.
 pub(crate) fn decode_request(list: &[Header]) -> Result<(request::Parts, Option<u64>), Malformed> {
-    let (mut method, mut scheme, mut authority, mut path) = (None, None, None, None);
+    let (mut method, mut scheme, mut authority, mut path, mut protocol) =
+        (None, None, None, None, None);
     let mut regular = Regular::default();
     let mut pseudo_done = false;
     for field in list {
@@ -173,6 +197,7 @@ pub(crate) fn decode_request(list: &[Header]) -> Result<(request::Parts, Option<
                 b"scheme" => &mut scheme,
                 b"authority" => &mut authority,
                 b"path" => &mut path,
+                b"protocol" => &mut protocol,
                 _ => return Err(Malformed::InvalidPseudoHeader),
             };
             if pseudo_done || slot.is_some() {
@@ -203,12 +228,35 @@ pub(crate) fn decode_request(list: &[Header]) -> Result<(request::Parts, Option<
         .transpose()?;
 
     let mut uri = http::uri::Parts::default();
-    if method == Method::CONNECT {
-        if scheme.is_some() || path.is_some() {
+    let connect_protocol = if method == Method::CONNECT {
+        if let Some(proto_bytes) = protocol {
+            let proto = std::str::from_utf8(proto_bytes)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .ok_or(Malformed::InvalidPseudoHeader)?;
+            let scheme = scheme
+                .filter(|scheme| !scheme.is_empty())
+                .ok_or(Malformed::MissingPseudoHeader(":scheme"))?;
+            let scheme = Scheme::try_from(scheme).map_err(|_| Malformed::InvalidTarget)?;
+            let path = path
+                .filter(|path| !path.is_empty())
+                .ok_or(Malformed::MissingPseudoHeader(":path"))?;
+            let path = PathAndQuery::try_from(path).map_err(|_| Malformed::InvalidTarget)?;
+            uri.scheme = Some(scheme);
+            uri.authority = Some(authority.ok_or(Malformed::MissingPseudoHeader(":authority"))?);
+            uri.path_and_query = Some(path);
+            Some(ConnectProtocol(ByteStr::from(proto)))
+        } else {
+            if scheme.is_some() || path.is_some() {
+                return Err(Malformed::InvalidPseudoHeader);
+            }
+            uri.authority = Some(authority.ok_or(Malformed::MissingPseudoHeader(":authority"))?);
+            None
+        }
+    } else {
+        if protocol.is_some() {
             return Err(Malformed::InvalidPseudoHeader);
         }
-        uri.authority = Some(authority.ok_or(Malformed::MissingPseudoHeader(":authority"))?);
-    } else {
         let scheme = scheme
             .filter(|scheme| !scheme.is_empty())
             .ok_or(Malformed::MissingPseudoHeader(":scheme"))?;
@@ -224,7 +272,8 @@ pub(crate) fn decode_request(list: &[Header]) -> Result<(request::Parts, Option<
         uri.scheme = Some(scheme);
         uri.authority = authority;
         uri.path_and_query = Some(path);
-    }
+        None
+    };
     let uri = Uri::from_parts(uri).map_err(|_| Malformed::InvalidTarget)?;
 
     let mut parts = http::Request::new(()).into_parts().0;
@@ -232,6 +281,9 @@ pub(crate) fn decode_request(list: &[Header]) -> Result<(request::Parts, Option<
     parts.uri = uri;
     parts.version = Version::HTTP_3;
     parts.headers = headers;
+    if let Some(proto) = connect_protocol {
+        parts.extensions.insert(proto);
+    }
     Ok((parts, content_length))
 }
 
