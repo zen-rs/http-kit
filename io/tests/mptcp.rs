@@ -193,8 +193,8 @@ mod linux_compio {
 #[cfg(all(feature = "tokio", target_os = "linux"))]
 mod linux_tokio {
     use http_kit_io::{
-        BufResult, Dial as _, DialMptcp as _, Listen as _, Listener as _, MptcpPolicy,
-        MultipathService, Read as _, Write as _, tokio::Tokio,
+        BufResult, DialMptcp as _, Listen as _, Listener as _, MptcpPolicy, MultipathService,
+        Read as _, Write as _, tokio::Tokio,
     };
 
     #[test]
