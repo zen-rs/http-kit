@@ -93,7 +93,11 @@ mod error;
 #[cfg(feature = "quiche")]
 mod fields;
 #[cfg(feature = "quiche")]
+mod h3_proto;
+#[cfg(feature = "quiche")]
 mod retry;
+#[cfg(feature = "quiche")]
+pub mod wt;
 
 /// The `http-kit-io` this crate's sockets and timers come from: its
 /// `DatagramSocket` and `Timer` traits are part of this crate's API, so naming
@@ -110,6 +114,11 @@ pub use crate::{
     },
     conn::ConnectionInfo,
     error::{Error, Malformed, Timeout, TrySendError},
+    fields::ConnectProtocol,
     retry::{RetryConfig, RetryWhen, TokenKey},
     server::{Server, ServerStats, Service},
+    wt::{
+        WebTransportAccepted, WebTransportPending, WebTransportRequest, WebTransportSession,
+        WtError, WtRecvStream, WtSendStream,
+    },
 };

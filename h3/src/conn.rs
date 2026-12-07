@@ -10,7 +10,7 @@ use std::{
 };
 
 use async_channel::Sender;
-use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
+use bytes::{Buf as _, Bytes, BytesMut};
 use http::HeaderMap;
 use http_kit::{Body, BodyFrame, Request, Response};
 use quiche::{
@@ -22,6 +22,8 @@ use crate::{
     Error, Malformed, Timeout, TrySendError,
     body::{Command, FrameSender, Message},
     fields,
+    h3_proto::H3Connection,
+    wt::{WebTransportAccepted, WebTransportSession, WtConnState, WtError},
 };
 
 /// An endpoint's name for one of its connections. Keys are never reused, so
@@ -130,6 +132,8 @@ pub(crate) enum Send {
     },
     /// The head is sent; body frames follow.
     Body(Outgoing),
+    /// The head is sent; stream stays open carrying WebTransport capsules.
+    WtSession,
     /// The message is sent, or the stream was reset.
     Done,
 }
@@ -171,6 +175,10 @@ pub(crate) struct Stream {
     pub(crate) credit: Option<Sender<()>>,
     /// A client's request, until its response head arrives.
     pub(crate) respond: Option<Sender<Result<Response, TrySendError>>>,
+    /// A client's pending WebTransport Extended `CONNECT`, until its response head arrives.
+    pub(crate) wt_open: Option<Sender<Result<(Response, WebTransportSession), WtError>>>,
+    /// Whether this stream carries a WebTransport Extended `CONNECT` session.
+    pub(crate) wt_session: bool,
     /// A client's request whose body is known to be empty, so none of it is
     /// read: handed back if the server rejects the stream unprocessed.
     pub(crate) unsent: Option<(http::request::Parts, Body)>,
@@ -196,7 +204,8 @@ pub(crate) struct Conn {
     /// `Conn` (a client's [`Connection`](crate::Connection) handed to its
     /// caller, a server's map growing) would otherwise copy.
     pub(crate) quic: Box<quiche::Connection>,
-    pub(crate) h3: Option<h3::Connection>,
+    pub(crate) h3: Option<H3Connection>,
+    pub(crate) wt: WtConnState,
     pub(crate) streams: HashMap<u64, Stream>,
     pub(crate) info: ConnectionInfo,
     pub(crate) read_size: usize,
@@ -225,6 +234,7 @@ impl Conn {
             key,
             quic,
             h3: None,
+            wt: WtConnState::default(),
             streams: HashMap::new(),
             info: ConnectionInfo { peer, local },
             read_size,
@@ -312,8 +322,8 @@ impl Conn {
         }
     }
 
-    /// Applies a command from a body or a stream task.
-    pub(crate) fn apply(&mut self, command: Command) {
+    /// Applies a command from a body, stream task, or WebTransport handle.
+    pub(crate) fn apply(&mut self, command: Command, mailbox: &Sender<Command>) {
         match command {
             Command::Demand(stream) => {
                 if let Some(recv) = self.recv_mut(stream.id) {
@@ -327,7 +337,7 @@ impl Conn {
                 parts,
                 body_len,
                 has_body,
-            } => self.respond(stream.id, &parts, body_len, has_body),
+            } => self.respond(stream.id, parts, body_len, has_body, mailbox),
             Command::Data(stream, data) => {
                 let Some(out) = self.outgoing(stream.id) else {
                     return;
@@ -350,6 +360,18 @@ impl Conn {
             ),
             Command::End(stream) => self.finish(stream.id, Tail::End),
             Command::Abort(stream, error) => self.abort(stream.id, &error),
+            Command::Wt(_, wt_cmd) => {
+                let closed_session = match &wt_cmd {
+                    crate::wt::WtCommand::CloseSession { session_id, .. } => Some(*session_id),
+                    _ => None,
+                };
+                self.wt
+                    .apply(self.key, mailbox, &mut self.quic, self.h3.as_mut(), wt_cmd);
+                if let Some(session_id) = closed_session {
+                    self.streams.remove(&session_id);
+                    self.unacknowledged.push(session_id);
+                }
+            }
         }
     }
 
@@ -382,17 +404,56 @@ impl Conn {
     fn respond(
         &mut self,
         id: u64,
-        parts: &http::response::Parts,
+        mut parts: http::response::Parts,
         body_len: Option<u64>,
         has_body: bool,
+        mailbox: &Sender<Command>,
     ) {
+        let accepted = parts.extensions.remove::<WebTransportAccepted>();
         let Some(stream) = self.streams.get_mut(&id) else {
+            if let Some(accepted) = accepted {
+                let _ = accepted
+                    .deliver
+                    .try_send(Err(WtError::Connection(Error::ConnectionClosed)));
+            }
             return;
         };
         if !matches!(stream.send, Send::Waiting) {
             return;
         }
-        match fields::encode_response(parts, body_len) {
+        if let Some(accepted) = accepted {
+            if accepted.session_id == id && parts.status.is_success() {
+                match fields::encode_response(&parts, None) {
+                    Ok(fields) => {
+                        stream.wt_session = true;
+                        stream.send = Send::Head {
+                            fields,
+                            fin: false,
+                            declared: None,
+                        };
+                        let session = self.wt.activate_session(self.key, id, mailbox, &self.quic);
+                        let _ = accepted.deliver.try_send(Ok(session));
+                        self.write(id);
+                    }
+                    Err(error) => {
+                        let _ = accepted
+                            .deliver
+                            .try_send(Err(WtError::Connection(error.clone())));
+                        self.wt.reject_early(id, &mut self.quic, self.h3.as_mut());
+                        self.abort(id, &error);
+                    }
+                }
+                return;
+            }
+            let _ = accepted
+                .deliver
+                .try_send(Err(WtError::Rejected(parts.status)));
+            self.wt.reject_early(id, &mut self.quic, self.h3.as_mut());
+        } else if stream.wt_session {
+            stream.wt_session = false;
+            self.wt.reject_early(id, &mut self.quic, self.h3.as_mut());
+        }
+        match fields::encode_response(&parts, body_len) {
             Ok(fields) => {
                 stream.send = Send::Head {
                     fields,
@@ -418,16 +479,19 @@ impl Conn {
             return;
         };
         let quic = &mut self.quic;
+        h3.flush_write(quic, id);
         let failed = loop {
             match &mut stream.send {
-                Send::Waiting | Send::Done => break None,
+                Send::Waiting | Send::WtSession | Send::Done => break None,
                 Send::Head {
                     fields,
                     fin,
                     declared,
-                } => match h3.send_response(quic, id, fields, *fin) {
+                } => match h3.send_headers(quic, id, fields, *fin) {
                     Ok(()) => {
-                        stream.send = if *fin {
+                        stream.send = if stream.wt_session {
+                            Send::WtSession
+                        } else if *fin {
                             Send::Done
                         } else {
                             Send::Body(Outgoing::new(*declared))
@@ -459,13 +523,11 @@ impl Conn {
                         Err(h3::Error::Done) => break None,
                         Err(error) => break Some(error),
                     },
-                    Tail::Trailers(trailers) => {
-                        match h3.send_additional_headers(quic, id, trailers, true, true) {
-                            Ok(()) => stream.send = Send::Done,
-                            Err(h3::Error::StreamBlocked) => break None,
-                            Err(error) => break Some(error),
-                        }
-                    }
+                    Tail::Trailers(trailers) => match h3.send_headers(quic, id, trailers, true) {
+                        Ok(()) => stream.send = Send::Done,
+                        Err(h3::Error::StreamBlocked) => break None,
+                        Err(error) => break Some(error),
+                    },
                 },
             }
         };
@@ -535,7 +597,7 @@ impl Conn {
         }
         if recv.readable {
             let mut buf = BytesMut::new();
-            match h3.recv_body_buf(&mut self.quic, id, (&mut buf).limit(self.read_size)) {
+            match h3.recv_body_buf(&mut self.quic, id, &mut buf, self.read_size) {
                 Ok(read) => {
                     recv.received += read as u64;
                     if recv
@@ -676,6 +738,14 @@ impl Conn {
             };
             respond.try_send(Err(failure)).ok();
         }
+        if let Some(wt_open) = stream.wt_open {
+            wt_open
+                .try_send(Err(WtError::Connection(error.clone())))
+                .ok();
+        }
+        if let Some(h3) = self.h3.as_mut() {
+            h3.remove_stream(&mut self.quic, id);
+        }
         if let Some(recv) = stream.recv {
             // A frame the consumer has not taken yet is moot now.
             recv.frames.force_send(Message::Error(error.clone())).ok();
@@ -714,11 +784,17 @@ impl Conn {
                 if let Some(respond) = stream.respond {
                     respond.try_send(Err(error.clone().into())).ok();
                 }
+                if let Some(wt_open) = stream.wt_open {
+                    wt_open
+                        .try_send(Err(WtError::Connection(error.clone())))
+                        .ok();
+                }
                 if let Some(recv) = stream.recv {
                     recv.frames.force_send(Message::Error(error.clone())).ok();
                 }
             }
         }
+        self.wt.fail_all(error);
     }
 
     /// Forgets a stream both halves of which are done. A server whose
@@ -728,7 +804,11 @@ impl Conn {
         let Some(stream) = self.streams.get_mut(&id) else {
             return;
         };
-        if !matches!(stream.send, Send::Done) || stream.respond.is_some() {
+        if !matches!(stream.send, Send::Done)
+            || stream.respond.is_some()
+            || stream.wt_open.is_some()
+            || stream.wt_session
+        {
             return;
         }
         if let Some(recv) = &stream.recv {
@@ -742,6 +822,9 @@ impl Conn {
             }
         }
         self.streams.remove(&id);
+        if let Some(h3) = self.h3.as_mut() {
+            h3.remove_stream(&mut self.quic, id);
+        }
         self.unacknowledged.push(id);
     }
 
@@ -763,7 +846,13 @@ impl Conn {
     /// Writes every stream quiche reports as writable again.
     pub(crate) fn write_unblocked(&mut self) {
         while let Some(id) = self.quic.stream_writable_next() {
-            self.write(id);
+            if let Some(h3) = self.h3.as_mut() {
+                h3.flush_write(&mut self.quic, id);
+            }
+            if self.streams.contains_key(&id) {
+                self.write(id);
+            }
+            self.wt.on_writable(&mut self.quic, self.h3.as_mut(), id);
         }
     }
 

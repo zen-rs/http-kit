@@ -19,6 +19,7 @@ quiche = [
     "dep:quiche",
     "dep:boring",
     "dep:http-kit",
+    "http-kit/wt",
     "dep:http-kit-io",
     "dep:http",
     "dep:bytes",

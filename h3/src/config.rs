@@ -294,6 +294,9 @@ pub struct ServerConfig {
     pub qpack_blocked_streams: u64,
     /// The most bytes one read of a request body hands up.
     pub read_size: usize,
+    /// Maximum concurrent WebTransport sessions accepted per connection
+    /// (`SETTINGS_WEBTRANSPORT_MAX_SESSIONS`). `0` disables WebTransport.
+    pub webtransport_max_sessions: u64,
     /// Address validation with a stateless Retry; `None` opens a connection
     /// for every Initial without one.
     ///
@@ -318,6 +321,7 @@ impl ServerConfig {
             qpack_max_table_capacity: 0,
             qpack_blocked_streams: 0,
             read_size: 64 * 1024,
+            webtransport_max_sessions: 64,
             retry: Some(RetryConfig::new(TokenKey::generate())),
         }
     }
@@ -348,8 +352,7 @@ impl ServerConfig {
             quic,
             H3Settings {
                 max_field_section_size: self.max_field_section_size,
-                qpack_max_table_capacity: self.qpack_max_table_capacity,
-                qpack_blocked_streams: self.qpack_blocked_streams,
+                webtransport_max_sessions: self.webtransport_max_sessions,
             },
         ))
     }
@@ -373,6 +376,9 @@ pub struct ClientConfig {
     pub qpack_blocked_streams: u64,
     /// The most bytes one read of a response body hands up.
     pub read_size: usize,
+    /// Maximum concurrent WebTransport sessions advertised to the server
+    /// (`SETTINGS_WEBTRANSPORT_MAX_SESSIONS`). `0` disables WebTransport.
+    pub webtransport_max_sessions: u64,
 }
 
 impl ClientConfig {
@@ -400,6 +406,7 @@ impl ClientConfig {
             qpack_max_table_capacity: 0,
             qpack_blocked_streams: 0,
             read_size: 64 * 1024,
+            webtransport_max_sessions: 64,
         }
     }
 
@@ -430,8 +437,7 @@ impl ClientConfig {
             quic,
             H3Settings {
                 max_field_section_size: self.max_field_section_size,
-                qpack_max_table_capacity: self.qpack_max_table_capacity,
-                qpack_blocked_streams: self.qpack_blocked_streams,
+                webtransport_max_sessions: self.webtransport_max_sessions,
             },
         ))
     }
@@ -457,26 +463,15 @@ impl TransportConfig {
         quic.set_max_send_udp_payload_size(self.max_send_udp_payload_size);
         quic.discover_pmtu(self.discover_pmtu);
         quic.set_disable_active_migration(self.disable_active_migration);
+        // RFC 9221 QUIC datagrams, required for HTTP/3 datagrams and WebTransport.
+        quic.enable_dgram(true, 1024, 1024);
         Ok(())
     }
 }
 
-/// The HTTP/3 settings an endpoint sends, kept as values: quiche's
-/// configuration is built for each connection that reaches HTTP/3.
+/// The HTTP/3 settings an endpoint sends when a connection becomes established.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct H3Settings {
-    max_field_section_size: u64,
-    qpack_max_table_capacity: u64,
-    qpack_blocked_streams: u64,
-}
-
-impl H3Settings {
-    pub(crate) fn build(self) -> quiche::h3::Config {
-        let mut config =
-            quiche::h3::Config::new().expect("quiche's default HTTP/3 settings are valid");
-        config.set_max_field_section_size(self.max_field_section_size);
-        config.set_qpack_max_table_capacity(self.qpack_max_table_capacity);
-        config.set_qpack_blocked_streams(self.qpack_blocked_streams);
-        config
-    }
+    pub(crate) max_field_section_size: u64,
+    pub(crate) webtransport_max_sessions: u64,
 }

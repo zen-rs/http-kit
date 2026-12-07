@@ -20,7 +20,11 @@ use futures_lite::{Stream, StreamExt as _, future::or};
 use http::HeaderMap;
 use http_kit::{Body, BodyError, BodyFrame};
 
-use crate::{Error, conn::StreamRef};
+use crate::{
+    Error,
+    conn::{ConnKey, StreamRef},
+    wt::WtCommand,
+};
 
 /// What a body or a stream's task tells the driver.
 pub(crate) enum Command {
@@ -43,11 +47,13 @@ pub(crate) enum Command {
     End(StreamRef),
     /// An outgoing body failed; the stream is reset.
     Abort(StreamRef, Error),
+    /// A WebTransport session or stream operation.
+    Wt(ConnKey, WtCommand),
 }
 
 impl Command {
-    /// The stream the command is about.
-    pub(crate) fn stream(&self) -> StreamRef {
+    /// The connection the command is about.
+    pub(crate) const fn conn(&self) -> ConnKey {
         match self {
             Self::Demand(stream)
             | Self::Discard(stream)
@@ -55,7 +61,8 @@ impl Command {
             | Self::Data(stream, _)
             | Self::Trailers(stream, _)
             | Self::End(stream)
-            | Self::Abort(stream, _) => *stream,
+            | Self::Abort(stream, _) => stream.conn,
+            Self::Wt(conn, _) => *conn,
         }
     }
 }

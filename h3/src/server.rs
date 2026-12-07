@@ -38,8 +38,10 @@ use crate::{
     config::H3Settings,
     conn::{Bounds, Conn, ConnKey, Recv, Send, Stream, StreamRef, code},
     driver::{Sources, Timers, Transmit, peer_error, received_on},
-    fields,
+    fields::{self, ConnectProtocol},
+    h3_proto::{H3Connection, H3Event},
     retry::{Refused, RetryConfig, Validator},
+    wt::{IncomingWtStream, WebTransportRequest},
 };
 
 /// Answers requests.
@@ -545,9 +547,9 @@ impl Endpoint<'_> {
     }
 
     fn command(&mut self, command: Command) {
-        let key = command.stream().conn;
+        let key = command.conn();
         if let Some(served) = self.conns.get_mut(&key) {
-            served.conn.apply(command);
+            served.conn.apply(command, &self.mailbox);
             self.touch(key);
         }
     }
@@ -575,7 +577,7 @@ impl Endpoint<'_> {
         let now = Instant::now();
         served.conn.on_timer(now);
         if served.conn.h3.is_none() && served.conn.quic.is_established() {
-            match h3::Connection::with_transport(&mut served.conn.quic, &self.h3.build()) {
+            match H3Connection::with_transport(&mut served.conn.quic, self.h3) {
                 Ok(h3) => {
                     served.conn.h3 = Some(h3);
                     if self.stopping {
@@ -590,13 +592,14 @@ impl Endpoint<'_> {
                 Ok(event) => event,
                 Err(h3::Error::Done) => break,
                 Err(error) => {
-                    // quiche has closed the connection with the matching code.
+                    // H3Connection has closed the connection with the matching code.
                     tracing::debug!(%error, "HTTP/3 connection error");
                     break;
                 }
             };
             match event {
-                h3::Event::Headers { list, more_frames } => {
+                H3Event::Settings => {}
+                H3Event::Headers { list, more_frames } => {
                     if let Some(stream) = served.conn.streams.get(&id) {
                         if stream.recv.is_some() {
                             served.conn.on_trailers(id, &list, more_frames);
@@ -607,16 +610,90 @@ impl Endpoint<'_> {
                         spawns.push(spawn);
                     }
                 }
-                h3::Event::Data => served.conn.on_data(id),
-                h3::Event::Finished => served.conn.on_finished(id),
-                h3::Event::Reset(code) => served.conn.on_reset(id, &Error::StreamReset(code)),
-                h3::Event::PriorityUpdate => {
-                    // Streams are served in arrival order; take the update
-                    // so quiche reports the next one.
-                    h3.take_last_priority_update(id).ok();
+                H3Event::Data => {
+                    if served.conn.wt.is_session(id) {
+                        let conn = &mut served.conn;
+                        if let Some(h3) = conn.h3.as_mut() {
+                            conn.wt.on_connect_data(&mut conn.quic, h3, id);
+                        }
+                        if !conn.wt.is_session(id) {
+                            conn.streams.remove(&id);
+                        }
+                    } else {
+                        served.conn.on_data(id);
+                    }
                 }
-                h3::Event::GoAway => {}
+                H3Event::Finished => {
+                    if served.conn.wt.is_session(id) {
+                        let conn = &mut served.conn;
+                        conn.wt
+                            .on_connect_ended(&mut conn.quic, conn.h3.as_mut(), id);
+                        conn.streams.remove(&id);
+                    } else {
+                        served.conn.on_finished(id);
+                    }
+                }
+                H3Event::Reset(code) => {
+                    if served.conn.wt.is_session(id) {
+                        let conn = &mut served.conn;
+                        conn.wt
+                            .on_connect_ended(&mut conn.quic, conn.h3.as_mut(), id);
+                        conn.streams.remove(&id);
+                    } else {
+                        served.conn.on_reset(id, &Error::StreamReset(code));
+                    }
+                }
+                H3Event::GoAway(_) => {}
+                H3Event::WtBidiStream {
+                    session_id,
+                    initial,
+                    fin,
+                } => {
+                    let conn = &mut served.conn;
+                    if let Some(h3) = conn.h3.as_mut() {
+                        conn.wt.on_incoming_stream(
+                            key,
+                            &self.mailbox,
+                            &mut conn.quic,
+                            h3,
+                            IncomingWtStream {
+                                session_id,
+                                stream_id: id,
+                                bidi: true,
+                                initial,
+                                fin,
+                            },
+                        );
+                    }
+                }
+                H3Event::WtUniStream {
+                    session_id,
+                    initial,
+                    fin,
+                } => {
+                    let conn = &mut served.conn;
+                    if let Some(h3) = conn.h3.as_mut() {
+                        conn.wt.on_incoming_stream(
+                            key,
+                            &self.mailbox,
+                            &mut conn.quic,
+                            h3,
+                            IncomingWtStream {
+                                session_id,
+                                stream_id: id,
+                                bidi: false,
+                                initial,
+                                fin,
+                            },
+                        );
+                    }
+                }
             }
+        }
+        {
+            let conn = &mut served.conn;
+            conn.wt
+                .poll(key, &self.mailbox, &mut conn.quic, conn.h3.as_mut());
         }
         served.conn.write_unblocked();
         // The alarm is the round trip a GOAWAY waits out; once it passed it
@@ -629,6 +706,7 @@ impl Endpoint<'_> {
         if served.goaway.is_some()
             && served.conn.alarm.is_none()
             && served.conn.streams.is_empty()
+            && !served.conn.wt.has_sessions()
             && delivered
         {
             served
@@ -755,8 +833,16 @@ fn request(
         conn.info.set_local(path.local_addr);
     }
     parts.extensions.insert(conn.info);
+    let is_webtransport = parts.method == Method::CONNECT
+        && parts
+            .extensions
+            .get::<ConnectProtocol>()
+            .is_some_and(|proto| proto.as_str() == http_kit::wt::PROTOCOL_WEBTRANSPORT);
+    if is_webtransport {
+        parts.extensions.insert(WebTransportRequest::new(id));
+    }
     let stream = conn.stream_ref(id);
-    let (body, recv) = if more_frames {
+    let (body, recv) = if more_frames && !is_webtransport {
         let (frames, body) = body::incoming(stream, mailbox.clone());
         (body, Some(Recv::new(frames, expected)))
     } else {
@@ -772,11 +858,13 @@ fn request(
             send: Send::Waiting,
             credit: Some(credit),
             respond: None,
+            wt_open: None,
+            wt_session: is_webtransport,
             unsent: None,
             head_request: false,
         },
     );
-    if !more_frames && expected.is_some_and(|len| len > 0) {
+    if !is_webtransport && !more_frames && expected.is_some_and(|len| len > 0) {
         conn.malformed(id, crate::Malformed::ContentLengthMismatch);
         return None;
     }
