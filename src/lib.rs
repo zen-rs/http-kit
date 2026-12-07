@@ -89,4 +89,7 @@ pub use cookie;
 #[cfg(feature = "ws")]
 pub mod ws;
 
+#[cfg(feature = "wt")]
+pub mod wt;
+
 pub use http::{header, method, uri, version, Extensions, Method, StatusCode, Uri, Version};
