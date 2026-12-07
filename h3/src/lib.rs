@@ -107,7 +107,7 @@ pub use http_kit_io;
 
 #[cfg(feature = "quiche")]
 pub use crate::{
-    client::{Client, Connection, SendRequest},
+    client::{Client, Connection, Migrator, SendRequest},
     config::{
         ClientConfig, CongestionControl, Identity, Presented, Rejection, Roots, ServerConfig,
         TransportConfig, Trust, Verifier,

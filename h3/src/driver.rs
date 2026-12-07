@@ -67,6 +67,31 @@ impl<'p, R: Future, Sl: Future<Output = ()>, Tk: Future<Output = ()>> Sources<'p
         }
     }
 
+    /// Restores a [`Sources`] bundle around a new receive future while keeping
+    /// the armed timer deadline and running stream tasks across a socket swap.
+    pub(crate) fn with_parts(
+        recv: Pin<&'p mut R>,
+        sleep: Pin<&'p mut Sl>,
+        sleep_at: Option<Instant>,
+        mailbox: Pin<&'p mut Receiver<Command>>,
+        tasks: FuturesUnordered<Tk>,
+    ) -> Self {
+        Self {
+            recv,
+            recv_armed: true,
+            sleep,
+            sleep_at,
+            mailbox,
+            tasks,
+        }
+    }
+
+    /// Releases the borrow on the receive future while preserving timer state
+    /// and running stream tasks.
+    pub(crate) fn into_parts(self) -> (Option<Instant>, FuturesUnordered<Tk>) {
+        (self.sleep_at, self.tasks)
+    }
+
     /// Starts the next receive, once the last one's buffer is processed.
     pub(crate) fn rearm_recv(&mut self, recv: R) {
         self.recv.set(recv);
@@ -203,7 +228,7 @@ pub(crate) fn received_on(bound: SocketAddr, meta: &RecvMeta) -> SocketAddr {
 /// anyway (and which a platform that cannot choose a source could not be
 /// asked for).
 fn source_of(bound: SocketAddr, local: SocketAddr) -> Option<IpAddr> {
-    (local != bound).then(|| local.ip())
+    (!local.ip().is_unspecified() && local.ip() != bound.ip()).then(|| local.ip())
 }
 
 /// A run of datagrams in the send buffer, all for one peer from one local
@@ -235,6 +260,13 @@ impl Transmit {
         }
     }
 
+    /// Updates the socket's bound address and GSO segment limit after a client
+    /// socket swap.
+    pub(crate) fn set_bound(&mut self, max_segments: usize, bound: SocketAddr) {
+        self.max_segments = max_segments.max(1);
+        self.bound = bound;
+    }
+
     /// Sends a stateless `reply` to `to` from the address `local` it was
     /// received on.
     pub(crate) async fn reply<S: DatagramSocket>(
@@ -256,6 +288,26 @@ impl Transmit {
     /// `now` for one that is not paced, so each is compared with a fresh
     /// reading.
     pub(crate) async fn flush<S: DatagramSocket>(&mut self, socket: &S, conn: &mut Conn) {
+        self.flush_inner(socket, conn, None).await;
+    }
+
+    /// Sends everything `conn` has to send on the `(from, to)` path.
+    pub(crate) async fn flush_path<S: DatagramSocket>(
+        &mut self,
+        socket: &S,
+        conn: &mut Conn,
+        from: SocketAddr,
+        to: SocketAddr,
+    ) {
+        self.flush_inner(socket, conn, Some((from, to))).await;
+    }
+
+    async fn flush_inner<S: DatagramSocket>(
+        &mut self,
+        socket: &S,
+        conn: &mut Conn,
+        path: Option<(SocketAddr, SocketAddr)>,
+    ) {
         let mut batch: Option<Batch> = None;
         loop {
             let start = batch.as_ref().map_or(0, |batch| batch.len);
@@ -271,7 +323,15 @@ impl Transmit {
                 self.buf[start..start + held.len].copy_from_slice(&conn.held_buf[..held.len]);
                 (held.len, held.to, held.from)
             } else {
-                match conn.quic.send(&mut self.buf[start..start + room]) {
+                let sent = match path {
+                    Some((from, to)) => conn.quic.send_on_path(
+                        &mut self.buf[start..start + room],
+                        Some(from),
+                        Some(to),
+                    ),
+                    None => conn.quic.send(&mut self.buf[start..start + room]),
+                };
+                match sent {
                     Ok((len, info)) => {
                         if info.at > Instant::now() {
                             // Paced: keep it until its release time.

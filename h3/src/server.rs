@@ -587,6 +587,53 @@ impl Endpoint<'_> {
                 Err(error) => tracing::debug!(%error, "HTTP/3 setup failed"),
             }
         }
+        if served.conn.quic.is_established() {
+            while served.conn.quic.scids_left() > 0 {
+                let scid = random_cid();
+                if served
+                    .conn
+                    .quic
+                    .new_scid(&scid, random_reset_token(), false)
+                    .is_ok()
+                {
+                    self.cids.insert(scid.clone(), key);
+                    served.cids.push(scid);
+                } else {
+                    break;
+                }
+            }
+            while let Some(retired) = served.conn.quic.retired_scid_next() {
+                self.cids.remove(&retired);
+                served.cids.retain(|cid| cid != &retired);
+            }
+            while let Some(event) = served.conn.quic.path_event_next() {
+                match event {
+                    quiche::PathEvent::PeerMigrated(local, peer) => {
+                        tracing::debug!(key, %local, %peer, "client migrated");
+                        served.conn.info.set_local(local);
+                        served.conn.info.set_peer(peer);
+                    }
+                    quiche::PathEvent::New(local, peer) => {
+                        tracing::trace!(key, %local, %peer, "new client path");
+                    }
+                    quiche::PathEvent::Validated(local, peer) => {
+                        tracing::trace!(key, %local, %peer, "client path validated");
+                    }
+                    quiche::PathEvent::FailedValidation(local, peer) => {
+                        tracing::debug!(key, %local, %peer, "client path validation failed");
+                    }
+                    quiche::PathEvent::Closed(local, peer) => {
+                        tracing::trace!(key, %local, %peer, "client path closed");
+                    }
+                    quiche::PathEvent::ReusedSourceConnectionId(seq, old, new) => {
+                        tracing::trace!(key, seq, ?old, ?new, "reused source connection ID");
+                    }
+                    other => {
+                        tracing::trace!(key, ?other, "client path event");
+                    }
+                }
+            }
+        }
         while let Some(h3) = served.conn.h3.as_mut() {
             let (id, event) = match h3.poll(&mut served.conn.quic) {
                 Ok(event) => event,
@@ -752,6 +799,13 @@ fn random_cid() -> ConnectionId<'static> {
     let mut id = vec![0; quiche::MAX_CONN_ID_LEN];
     boring::rand::rand_bytes(&mut id).expect("BoringSSL's random generator does not fail");
     ConnectionId::from_vec(id)
+}
+
+/// A fresh stateless reset token for a new source connection ID.
+fn random_reset_token() -> u128 {
+    let mut token = [0u8; 16];
+    boring::rand::rand_bytes(&mut token).expect("BoringSSL's random generator does not fail");
+    u128::from_be_bytes(token)
 }
 
 /// Sends a connection its GOAWAY, or closes one that has not reached

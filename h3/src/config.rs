@@ -102,7 +102,7 @@ impl Default for TransportConfig {
             max_recv_udp_payload_size: 65_527,
             max_send_udp_payload_size: 1350,
             discover_pmtu: false,
-            disable_active_migration: true,
+            disable_active_migration: false,
         }
     }
 }
@@ -463,6 +463,10 @@ impl TransportConfig {
         quic.set_max_send_udp_payload_size(self.max_send_udp_payload_size);
         quic.discover_pmtu(self.discover_pmtu);
         quic.set_disable_active_migration(self.disable_active_migration);
+        // Allow multiple active connection IDs (1 active + 3 spare) so a
+        // client can migrate across rapid network switches without waiting for
+        // RETIRE_CONNECTION_ID round trips (RFC 9000 §18.2 minimum is 2).
+        quic.set_active_connection_id_limit(4);
         // RFC 9221 QUIC datagrams, required for HTTP/3 datagrams and WebTransport.
         quic.enable_dgram(true, 1024, 1024);
         Ok(())
