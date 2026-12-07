@@ -77,6 +77,8 @@ pub mod readiness;
 pub mod async_io;
 #[cfg(feature = "compio")]
 pub mod compio;
+#[cfg(all(feature = "mptcp", any(target_os = "macos", target_os = "ios")))]
+pub mod nw;
 #[cfg(feature = "tokio")]
 pub mod tokio;
 
@@ -101,6 +103,9 @@ pub use crate::{
 
 #[cfg(unix)]
 pub use crate::stream::WriteControl;
+
+#[cfg(feature = "mptcp")]
+pub use zenpath::{self, MptcpPolicy, MultipathService};
 
 /// A connected stream socket: whole for a handshake, split for full-duplex
 /// protocols.
@@ -132,6 +137,25 @@ pub trait Dial {
 
     /// Opens a connection to `addr`.
     fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Connection>>;
+}
+
+/// Opens TCP or Multipath TCP (MPTCP) connections honoring an [`MptcpPolicy`].
+///
+/// On Linux (`compio`, `tokio`, `async-io`), enabled policies create sockets with
+/// `IPPROTO_MPTCP` (falling back to standard TCP under [`MptcpPolicy::Preferred`]
+/// when the kernel does not support MPTCP). On Apple platforms, [`nw::NwDial`]
+/// dials through `Network.framework` (`nw_connection_t`). On platforms without
+/// kernel `IPPROTO_MPTCP`, [`MptcpPolicy::Required`] fails with
+/// [`io::ErrorKind::Unsupported`] and [`MptcpPolicy::Preferred`] falls back to
+/// standard TCP.
+#[cfg(feature = "mptcp")]
+pub trait DialMptcp: Dial {
+    /// Opens a connection to `addr` honoring `policy`.
+    fn connect_mptcp(
+        &self,
+        addr: SocketAddr,
+        policy: MptcpPolicy,
+    ) -> impl Future<Output = io::Result<Self::Connection>>;
 }
 
 /// Opens Unix-domain stream connections.

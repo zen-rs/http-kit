@@ -35,6 +35,39 @@ use crate::{DialUnix, FromStdUnix, ListenUnix};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Tokio;
 
+#[cfg(feature = "mptcp")]
+impl Tokio {
+    /// Returns a tokio implementation whose TCP dials and listeners honor
+    /// `mptcp` (`IPPROTO_MPTCP` on Linux).
+    #[must_use]
+    pub const fn with_mptcp(self, mptcp: crate::MptcpPolicy) -> TokioMptcp {
+        TokioMptcp::new(mptcp)
+    }
+}
+
+/// The tokio implementation configured with an [`crate::MptcpPolicy`] for TCP
+/// dials and listeners (`IPPROTO_MPTCP` on Linux).
+#[cfg(feature = "mptcp")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokioMptcp {
+    mptcp: crate::MptcpPolicy,
+}
+
+#[cfg(feature = "mptcp")]
+impl TokioMptcp {
+    /// Creates a tokio implementation honoring `mptcp`.
+    #[must_use]
+    pub const fn new(mptcp: crate::MptcpPolicy) -> Self {
+        Self { mptcp }
+    }
+
+    /// The Multipath TCP policy applied to TCP dials and listeners.
+    #[must_use]
+    pub const fn mptcp(&self) -> crate::MptcpPolicy {
+        self.mptcp
+    }
+}
+
 /// A connected TCP stream.
 pub type TcpStream = readiness::Stream<::tokio::net::TcpStream>;
 /// A listening TCP socket.
@@ -61,6 +94,149 @@ impl Dial for Tokio {
         ::tokio::net::TcpStream::connect(addr)
             .await
             .map(readiness::Stream::new)
+    }
+}
+
+#[cfg(feature = "mptcp")]
+async fn connect_tokio_mptcp(
+    addr: SocketAddr,
+    policy: crate::MptcpPolicy,
+) -> io::Result<TcpStream> {
+    if !policy.is_enabled() {
+        return ::tokio::net::TcpStream::connect(addr)
+            .await
+            .map(readiness::Stream::new);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{FromRawFd as _, IntoRawFd as _};
+
+        let created =
+            zenpath::mptcp::linux::create_socket(socket2::Domain::for_address(addr), policy)?;
+        // SAFETY: `created.socket` is an owned, non-blocking stream socket descriptor.
+        let socket = unsafe { ::tokio::net::TcpSocket::from_raw_fd(created.socket.into_raw_fd()) };
+        socket.connect(addr).await.map(readiness::Stream::new)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if policy.is_required() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "kernel IPPROTO_MPTCP sockets are only supported on Linux",
+            ));
+        }
+        ::tokio::net::TcpStream::connect(addr)
+            .await
+            .map(readiness::Stream::new)
+    }
+}
+
+#[cfg(feature = "mptcp")]
+impl crate::DialMptcp for Tokio {
+    async fn connect_mptcp(
+        &self,
+        addr: SocketAddr,
+        policy: crate::MptcpPolicy,
+    ) -> io::Result<TcpStream> {
+        connect_tokio_mptcp(addr, policy).await
+    }
+}
+
+#[cfg(feature = "mptcp")]
+impl Timer for TokioMptcp {
+    fn sleep_until(&self, deadline: Instant) -> impl Future<Output = ()> {
+        Tokio.sleep_until(deadline)
+    }
+}
+
+#[cfg(feature = "mptcp")]
+impl Dial for TokioMptcp {
+    type Connection = TcpStream;
+
+    async fn connect(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+        connect_tokio_mptcp(addr, self.mptcp).await
+    }
+}
+
+#[cfg(feature = "mptcp")]
+impl crate::DialMptcp for TokioMptcp {
+    async fn connect_mptcp(
+        &self,
+        addr: SocketAddr,
+        policy: crate::MptcpPolicy,
+    ) -> io::Result<TcpStream> {
+        connect_tokio_mptcp(addr, policy).await
+    }
+}
+
+#[cfg(all(unix, feature = "mptcp"))]
+impl DialUnix for TokioMptcp {
+    type UnixConnection = UnixStream;
+
+    fn connect_unix(&self, path: &std::path::Path) -> impl Future<Output = io::Result<UnixStream>> {
+        Tokio.connect_unix(path)
+    }
+}
+
+#[cfg(feature = "mptcp")]
+impl Listen for TokioMptcp {
+    type Listener = TcpListener;
+
+    fn bind_tcp(&self, addr: SocketAddr) -> io::Result<TcpListener> {
+        if self.mptcp.is_enabled() {
+            #[cfg(target_os = "linux")]
+            {
+                let bound = zenpath::mptcp::linux::bind_listener(addr, 128, false, self.mptcp)?;
+                return self.tcp_listener(bound.listener);
+            }
+            #[cfg(not(target_os = "linux"))]
+            if self.mptcp.is_required() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "kernel IPPROTO_MPTCP listeners are only supported on Linux",
+                ));
+            }
+        }
+        Tokio.bind_tcp(addr)
+    }
+}
+
+#[cfg(all(unix, feature = "mptcp"))]
+impl ListenUnix for TokioMptcp {
+    type UnixListener = UnixListener;
+
+    fn bind_unix(&self, path: &std::path::Path) -> io::Result<UnixListener> {
+        Tokio.bind_unix(path)
+    }
+}
+
+#[cfg(feature = "mptcp")]
+impl Datagram for TokioMptcp {
+    type UdpSocket = UdpSocket;
+
+    fn bind_udp(&self, addr: SocketAddr) -> impl Future<Output = io::Result<UdpSocket>> {
+        Tokio.bind_udp(addr)
+    }
+}
+
+#[cfg(all(unix, feature = "mptcp"))]
+impl FromStdUnix for TokioMptcp {
+    fn unix_listener(
+        &self,
+        listener: std::os::unix::net::UnixListener,
+    ) -> io::Result<UnixListener> {
+        Tokio.unix_listener(listener)
+    }
+}
+
+#[cfg(feature = "mptcp")]
+impl FromStd for TokioMptcp {
+    fn tcp_listener(&self, listener: std::net::TcpListener) -> io::Result<TcpListener> {
+        Tokio.tcp_listener(listener)
+    }
+
+    fn udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<UdpSocket> {
+        Tokio.udp_socket(socket)
     }
 }
 
