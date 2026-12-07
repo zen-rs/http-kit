@@ -21,6 +21,7 @@ use std::{
 
 use async_channel::{Receiver, Sender};
 use futures_lite::Stream as _;
+use futures_util::stream::FuturesUnordered;
 use http::{Method, StatusCode};
 use http_kit::{Body, Deadlines, Request, Response, utils::ByteStr};
 use http_kit_io::{BufResult, DatagramSocket, Timer, datagram::MAX_COALESCED_BYTES};
@@ -95,6 +96,7 @@ impl Client {
         )?);
         let (send, exchanges) = async_channel::bounded(1);
         let (wt_tx, wt_rx) = async_channel::unbounded();
+        let (migrations_tx, migrations_rx) = async_channel::unbounded();
         let (mailbox, inbox) = async_channel::unbounded();
         let (ready, handshake) = Readiness::new();
         Ok((
@@ -110,6 +112,8 @@ impl Client {
                 h3: self.h3,
                 exchanges,
                 wt_opens: wt_rx,
+                migrations_tx,
+                migrations_rx,
                 mailbox,
                 inbox,
                 ready,
@@ -169,6 +173,59 @@ impl Drop for Exchange {
 struct WtOpen {
     parts: http::request::Parts,
     reply: Sender<Result<(Response, WebTransportSession), WtError>>,
+}
+
+/// A pending active QUIC path migration onto a fresh datagram socket.
+struct Migrate<S> {
+    socket: S,
+    reply: Sender<Result<(), Error>>,
+}
+
+/// Migrates a running client [`Connection`] onto a newly bound datagram socket
+/// (RFC 9000 §9 active connection migration).
+///
+/// Obtained via [`Connection::migrator`] before calling [`Connection::run`].
+pub struct Migrator<S> {
+    tx: Sender<Migrate<S>>,
+}
+
+impl<S> Clone for Migrator<S> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+        }
+    }
+}
+
+impl<S> fmt::Debug for Migrator<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Migrator")
+            .field("closed", &self.tx.is_closed())
+            .finish()
+    }
+}
+
+impl<S: DatagramSocket> Migrator<S> {
+    /// Migrates the connection onto `socket` using
+    /// `quiche::Connection::migrate_source`, swapping the driver's active
+    /// datagram socket and immediately flushing path-validation packets.
+    ///
+    /// If the peer disabled active migration or migration cannot start (for
+    /// example, no spare connection IDs are available or the handshake has not
+    /// completed), this returns an error without disturbing the existing
+    /// socket.
+    ///
+    /// # Errors
+    ///
+    /// The socket cannot report its address, the connection is not established
+    /// or has closed, or QUIC rejected active migration.
+    pub async fn migrate(&self, socket: S) -> Result<(), Error> {
+        let (reply, rx) = async_channel::bounded(1);
+        self.tx
+            .try_send(Migrate { socket, reply })
+            .map_err(|_| Error::ConnectionClosed)?;
+        rx.recv().await.map_err(|_| Error::ConnectionClosed)?
+    }
 }
 
 /// Sends requests on a connection.
@@ -304,9 +361,22 @@ pub struct Connection<S, T> {
     h3: H3Settings,
     exchanges: Receiver<Exchange>,
     wt_opens: Receiver<WtOpen>,
+    migrations_tx: Sender<Migrate<S>>,
+    migrations_rx: Receiver<Migrate<S>>,
     mailbox: Sender<Command>,
     inbox: Receiver<Command>,
     ready: Readiness,
+}
+
+impl<S, T> Connection<S, T> {
+    /// Returns a [`Migrator`] handle that can migrate this connection onto a
+    /// newly bound datagram socket while [`run`](Self::run) is executing.
+    #[must_use]
+    pub fn migrator(&self) -> Migrator<S> {
+        Migrator {
+            tx: self.migrations_tx.clone(),
+        }
+    }
 }
 
 impl<S, T> fmt::Debug for Connection<S, T> {
@@ -417,22 +487,29 @@ impl<S: DatagramSocket, T: Timer> Connection<S, T> {
 
     async fn drive(self) -> Result<(), Error> {
         let Self {
-            socket,
+            mut socket,
             timer,
             mut conn,
             h3: settings,
             exchanges,
             wt_opens,
+            migrations_tx,
+            migrations_rx,
             mailbox,
             inbox,
             ready,
         } = self;
-        let recv = pin!(socket.recv_from(Vec::with_capacity(MAX_COALESCED_BYTES)));
-        let sleep = pin!(timer.sleep_until(Instant::now()));
-        let inbox = pin!(inbox);
+        // Drop the internal sender so `migrations_rx` closes immediately if no
+        // caller ever requested a `Migrator`.
+        drop(migrations_tx);
+        let mut sleep = pin!(timer.sleep_until(Instant::now()));
+        let mut inbox = pin!(inbox);
         let mut exchanges = pin!(exchanges);
         let mut wt_opens = pin!(wt_opens);
-        let mut sources = Sources::new(recv, sleep, inbox);
+        let mut migrations = pin!(migrations_rx);
+        let mut migrations_open = true;
+        let mut sleep_at = None;
+        let mut tasks = FuturesUnordered::new();
         let mut transmit = Transmit::new(socket.max_send_segments(), conn.info.local_addr());
         let mut commands = Vec::new();
         let mut waiting: VecDeque<Queued> = VecDeque::new();
@@ -440,153 +517,230 @@ impl<S: DatagramSocket, T: Timer> Connection<S, T> {
         let mut accepting = true;
         let mut closing = false;
         let mut dirty = true;
-        loop {
-            let woken = sources
-                .wait(&mut commands, dirty, |cx| {
-                    if accepting && let Poll::Ready(Some(wt_open)) = wt_opens.as_mut().poll_next(cx)
-                    {
-                        return Some(ClientWake::Wt(wt_open));
+
+        'socket: loop {
+            let (new_socket, new_local, reply) = {
+                let recv = pin!(socket.recv_from(Vec::with_capacity(MAX_COALESCED_BYTES)));
+                let mut sources =
+                    Sources::with_parts(recv, sleep.as_mut(), sleep_at, inbox.as_mut(), tasks);
+                let swap = loop {
+                    let woken = sources
+                        .wait(&mut commands, dirty, |cx| {
+                            if migrations_open {
+                                match migrations.as_mut().poll_next(cx) {
+                                    Poll::Ready(Some(migrate)) => {
+                                        return Some(ClientWake::Migrate(migrate));
+                                    }
+                                    Poll::Ready(None) => migrations_open = false,
+                                    Poll::Pending => {}
+                                }
+                            }
+                            if accepting
+                                && let Poll::Ready(Some(wt_open)) = wt_opens.as_mut().poll_next(cx)
+                            {
+                                return Some(ClientWake::Wt(wt_open));
+                            }
+                            if !accepting || !waiting.is_empty() {
+                                return None;
+                            }
+                            match exchanges.as_mut().poll_next(cx) {
+                                Poll::Ready(Some(exchange)) => Some(ClientWake::Http(exchange)),
+                                Poll::Ready(None) => Some(ClientWake::Closed),
+                                Poll::Pending => None,
+                            }
+                        })
+                        .await;
+                    dirty = false;
+                    let mut pending_migrate = None;
+                    match woken.extra {
+                        Some(ClientWake::Http(exchange)) => waiting.extend(Queued::new(exchange)),
+                        Some(ClientWake::Wt(wt_open)) => wt_waiting.push_back(wt_open),
+                        Some(ClientWake::Migrate(migrate)) => pending_migrate = Some(migrate),
+                        Some(ClientWake::Closed) => accepting = false,
+                        None => {}
                     }
-                    if !accepting || !waiting.is_empty() {
-                        return None;
+                    while let Ok(wt_open) = wt_opens.try_recv() {
+                        wt_waiting.push_back(wt_open);
                     }
-                    match exchanges.as_mut().poll_next(cx) {
-                        Poll::Ready(Some(exchange)) => Some(ClientWake::Http(exchange)),
-                        Poll::Ready(None) => Some(ClientWake::Closed),
-                        Poll::Pending => None,
+                    if let Some(BufResult(received, mut buf)) = woken.received {
+                        match received {
+                            Ok(meta) => {
+                                let info = quiche::RecvInfo {
+                                    from: meta.from(),
+                                    to: conn.info.local_addr(),
+                                };
+                                for range in meta.segments() {
+                                    match conn.quic.recv(&mut buf[range], info) {
+                                        Ok(_) | Err(quiche::Error::Done) => {}
+                                        Err(error) => tracing::debug!(%error, "packet rejected"),
+                                    }
+                                }
+                            }
+                            Err(error) if peer_error(&error) => {
+                                tracing::debug!(%error, "receive reported the server's error");
+                            }
+                            Err(error) => {
+                                let error = Error::from(error);
+                                ready.report(Err(error.clone()));
+                                migrations.close();
+                                if let Some(migrate) = pending_migrate {
+                                    let _ = migrate.reply.try_send(Err(error.clone()));
+                                }
+                                while let Ok(migrate) = migrations.try_recv() {
+                                    let _ = migrate.reply.try_send(Err(error.clone()));
+                                }
+                                return Err(error);
+                            }
+                        }
+                        sources.rearm_recv(socket.recv_from(buf));
                     }
-                })
-                .await;
-            dirty = false;
-            match woken.extra {
-                Some(ClientWake::Http(exchange)) => waiting.extend(Queued::new(exchange)),
-                Some(ClientWake::Wt(wt_open)) => wt_waiting.push_back(wt_open),
-                Some(ClientWake::Closed) => accepting = false,
-                None => {}
-            }
-            while let Ok(wt_open) = wt_opens.try_recv() {
-                wt_waiting.push_back(wt_open);
-            }
-            if let Some(BufResult(received, mut buf)) = woken.received {
-                match received {
-                    Ok(meta) => {
-                        let info = quiche::RecvInfo {
-                            from: meta.from(),
-                            to: conn.info.local_addr(),
-                        };
-                        for range in meta.segments() {
-                            match conn.quic.recv(&mut buf[range], info) {
-                                Ok(_) | Err(quiche::Error::Done) => {}
-                                Err(error) => tracing::debug!(%error, "packet rejected"),
+                    for command in commands.drain(..) {
+                        conn.apply(command, &mailbox);
+                    }
+
+                    conn.on_timer(Instant::now());
+                    conn.expire(Instant::now());
+                    if conn.quic.is_established() {
+                        ready.report(Ok(()));
+                        replenish_client_cids(&mut conn.quic);
+                        drain_client_path_events(&mut conn.quic);
+                    }
+                    if let Some(migrate) = pending_migrate {
+                        if conn.quic.is_closed() {
+                            let _ = migrate.reply.try_send(Err(Error::ConnectionClosed));
+                        } else if !conn.quic.is_established()
+                            || conn
+                                .quic
+                                .peer_transport_params()
+                                .is_some_and(|params| params.disable_active_migration)
+                        {
+                            let _ = migrate
+                                .reply
+                                .try_send(Err(Error::Quic(quiche::Error::InvalidState)));
+                        } else {
+                            match migrate.socket.local_addr() {
+                                Err(error) => {
+                                    let _ = migrate.reply.try_send(Err(Error::from(error)));
+                                }
+                                Ok(new_local) => match conn.quic.migrate_source(new_local) {
+                                    Ok(_) => {
+                                        break (migrate.socket, new_local, migrate.reply);
+                                    }
+                                    Err(error) => {
+                                        let _ = migrate.reply.try_send(Err(Error::from(error)));
+                                    }
+                                },
                             }
                         }
                     }
-                    Err(error) if peer_error(&error) => {
-                        tracing::debug!(%error, "receive reported the server's error");
+                    if conn.h3.is_none() && conn.quic.is_established() {
+                        match H3Connection::with_transport(&mut conn.quic, settings) {
+                            Ok(h3) => conn.h3 = Some(h3),
+                            Err(error) => tracing::debug!(%error, "HTTP/3 setup failed"),
+                        }
                     }
-                    Err(error) => {
-                        let error = Error::from(error);
+                    while let Some(opened) = open_next(&mut conn, &mut waiting, &mailbox) {
+                        sources.tasks.extend(opened);
+                    }
+                    open_wt_next(&mut conn, &mut wt_waiting);
+                    if events(&mut conn, &mailbox) {
+                        // GOAWAY: nothing new will be processed.
+                        accepting = false;
+                        exchanges.close();
+                        wt_opens.close();
+                        for queued in waiting.drain(..) {
+                            queued.refuse(Error::RequestRejected);
+                        }
+                        for wt_open in wt_waiting.drain(..) {
+                            let _ = wt_open
+                                .reply
+                                .try_send(Err(WtError::Connection(Error::RequestRejected)));
+                        }
+                        // Sent before the handle closed, and not yet taken.
+                        while let Ok(exchange) = exchanges.try_recv() {
+                            exchange.refuse(Error::RequestRejected);
+                        }
+                        while let Ok(wt_open) = wt_opens.try_recv() {
+                            let _ = wt_open
+                                .reply
+                                .try_send(Err(WtError::Connection(Error::RequestRejected)));
+                        }
+                    }
+                    open_wt_next(&mut conn, &mut wt_waiting);
+                    conn.wt
+                        .poll(conn.key, &mailbox, &mut conn.quic, conn.h3.as_mut());
+                    conn.write_unblocked();
+                    // Checked on every pass, which also forgets delivered streams.
+                    let delivered = conn.delivered();
+                    if !accepting
+                        && waiting.is_empty()
+                        && wt_waiting.is_empty()
+                        && conn.streams.is_empty()
+                        && !conn.wt.has_sessions()
+                        && delivered
+                        && !closing
+                    {
+                        closing = true;
+                        conn.quic
+                            .close(true, code(WireErrorCode::NoError), b"")
+                            .ok();
+                    }
+
+                    let local = conn.info.local_addr();
+                    let peer = conn.info.peer_addr();
+                    transmit.flush_path(&socket, &mut conn, local, peer).await;
+                    if conn.quic.is_closed() {
+                        let outcome = conn.outcome();
+                        let error = outcome.clone().err().unwrap_or(Error::ConnectionClosed);
                         ready.report(Err(error.clone()));
-                        return Err(error);
+                        conn.fail_all(&error);
+                        for queued in waiting.drain(..) {
+                            queued.refuse(error.clone());
+                        }
+                        for wt_open in wt_waiting.drain(..) {
+                            let _ = wt_open
+                                .reply
+                                .try_send(Err(WtError::Connection(error.clone())));
+                        }
+                        exchanges.close();
+                        wt_opens.close();
+                        migrations.close();
+                        while let Ok(exchange) = exchanges.try_recv() {
+                            exchange.refuse(error.clone());
+                        }
+                        while let Ok(wt_open) = wt_opens.try_recv() {
+                            let _ = wt_open
+                                .reply
+                                .try_send(Err(WtError::Connection(error.clone())));
+                        }
+                        while let Ok(migrate) = migrations.try_recv() {
+                            let _ = migrate.reply.try_send(Err(error.clone()));
+                        }
+                        return outcome;
                     }
-                }
-                sources.rearm_recv(socket.recv_from(buf));
-            }
-            for command in commands.drain(..) {
-                conn.apply(command, &mailbox);
-            }
+                    sources.arm_timer(
+                        [conn.next_deadline(), conn.stream_deadline()]
+                            .into_iter()
+                            .flatten()
+                            .min(),
+                        |at| timer.sleep_until(at),
+                    );
+                };
+                (sleep_at, tasks) = sources.into_parts();
+                swap
+            };
 
-            conn.on_timer(Instant::now());
-            conn.expire(Instant::now());
-            if conn.quic.is_established() {
-                ready.report(Ok(()));
-            }
-            if conn.h3.is_none() && conn.quic.is_established() {
-                match H3Connection::with_transport(&mut conn.quic, settings) {
-                    Ok(h3) => conn.h3 = Some(h3),
-                    Err(error) => tracing::debug!(%error, "HTTP/3 setup failed"),
-                }
-            }
-            while let Some(opened) = open_next(&mut conn, &mut waiting, &mailbox) {
-                sources.tasks.extend(opened);
-            }
-            open_wt_next(&mut conn, &mut wt_waiting);
-            if events(&mut conn, &mailbox) {
-                // GOAWAY: nothing new will be processed.
-                accepting = false;
-                exchanges.close();
-                wt_opens.close();
-                for queued in waiting.drain(..) {
-                    queued.refuse(Error::RequestRejected);
-                }
-                for wt_open in wt_waiting.drain(..) {
-                    let _ = wt_open
-                        .reply
-                        .try_send(Err(WtError::Connection(Error::RequestRejected)));
-                }
-                // Sent before the handle closed, and not yet taken.
-                while let Ok(exchange) = exchanges.try_recv() {
-                    exchange.refuse(Error::RequestRejected);
-                }
-                while let Ok(wt_open) = wt_opens.try_recv() {
-                    let _ = wt_open
-                        .reply
-                        .try_send(Err(WtError::Connection(Error::RequestRejected)));
-                }
-            }
-            open_wt_next(&mut conn, &mut wt_waiting);
-            conn.wt
-                .poll(conn.key, &mailbox, &mut conn.quic, conn.h3.as_mut());
-            conn.write_unblocked();
-            // Checked on every pass, which also forgets delivered streams.
-            let delivered = conn.delivered();
-            if !accepting
-                && waiting.is_empty()
-                && wt_waiting.is_empty()
-                && conn.streams.is_empty()
-                && !conn.wt.has_sessions()
-                && delivered
-                && !closing
-            {
-                closing = true;
-                conn.quic
-                    .close(true, code(WireErrorCode::NoError), b"")
-                    .ok();
-            }
-
-            transmit.flush(&socket, &mut conn).await;
-            if conn.quic.is_closed() {
-                let outcome = conn.outcome();
-                let error = outcome.clone().err().unwrap_or(Error::ConnectionClosed);
-                ready.report(Err(error.clone()));
-                conn.fail_all(&error);
-                for queued in waiting.drain(..) {
-                    queued.refuse(error.clone());
-                }
-                for wt_open in wt_waiting.drain(..) {
-                    let _ = wt_open
-                        .reply
-                        .try_send(Err(WtError::Connection(error.clone())));
-                }
-                exchanges.close();
-                wt_opens.close();
-                while let Ok(exchange) = exchanges.try_recv() {
-                    exchange.refuse(error.clone());
-                }
-                while let Ok(wt_open) = wt_opens.try_recv() {
-                    let _ = wt_open
-                        .reply
-                        .try_send(Err(WtError::Connection(error.clone())));
-                }
-                return outcome;
-            }
-            sources.arm_timer(
-                [conn.next_deadline(), conn.stream_deadline()]
-                    .into_iter()
-                    .flatten()
-                    .min(),
-                |at| timer.sleep_until(at),
-            );
+            socket = new_socket;
+            conn.info.set_local(new_local);
+            conn.held = None;
+            transmit.set_bound(socket.max_send_segments(), new_local);
+            let peer = conn.info.peer_addr();
+            transmit
+                .flush_path(&socket, &mut conn, new_local, peer)
+                .await;
+            let _ = reply.try_send(Ok(()));
+            dirty = true;
+            continue 'socket;
         }
     }
 }
@@ -661,10 +815,50 @@ fn open_next(
 }
 
 /// What woke the client driver's extra event source.
-enum ClientWake {
+enum ClientWake<S> {
     Http(Exchange),
     Wt(WtOpen),
+    Migrate(Migrate<S>),
     Closed,
+}
+
+/// Supplies spare source connection IDs so active migration has identifiers
+/// ready on the client side as well.
+fn replenish_client_cids(quic: &mut quiche::Connection) {
+    while quic.scids_left() > 0 {
+        let mut id = vec![0; quiche::MAX_CONN_ID_LEN];
+        boring::rand::rand_bytes(&mut id).expect("BoringSSL's random generator does not fail");
+        let scid = quiche::ConnectionId::from_vec(id);
+        let mut token = [0u8; 16];
+        boring::rand::rand_bytes(&mut token).expect("BoringSSL's random generator does not fail");
+        if quic
+            .new_scid(&scid, u128::from_be_bytes(token), false)
+            .is_err()
+        {
+            break;
+        }
+    }
+    while quic.retired_scid_next().is_some() {}
+}
+
+/// Drains client-side path validation/lifecycle events for tracing.
+fn drain_client_path_events(quic: &mut quiche::Connection) {
+    while let Some(event) = quic.path_event_next() {
+        match event {
+            quiche::PathEvent::Validated(local, peer) => {
+                tracing::debug!(%local, %peer, "migrated path validated");
+            }
+            quiche::PathEvent::FailedValidation(local, peer) => {
+                tracing::debug!(%local, %peer, "migrated path validation failed");
+            }
+            quiche::PathEvent::Closed(local, peer) => {
+                tracing::trace!(%local, %peer, "path closed");
+            }
+            other => {
+                tracing::trace!(?other, "path event");
+            }
+        }
+    }
 }
 
 /// Opens queued WebTransport Extended `CONNECT` streams once the server's
