@@ -63,6 +63,48 @@ impl Dial for AsyncIo {
     }
 }
 
+#[cfg(feature = "mptcp")]
+impl crate::DialMptcp for AsyncIo {
+    async fn connect_mptcp(
+        &self,
+        addr: SocketAddr,
+        policy: crate::MptcpPolicy,
+    ) -> io::Result<TcpStream> {
+        if !policy.is_enabled() {
+            return self.connect(addr).await;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let created =
+                zenpath::mptcp::linux::create_socket(socket2::Domain::for_address(addr), policy)?;
+            match created.socket.connect(&addr.into()) {
+                Ok(()) => {}
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == Some(libc::EINPROGRESS) => {}
+                Err(error) => return Err(error),
+            }
+            let stream: std::net::TcpStream = created.socket.into();
+            let stream = Async::new_nonblocking(stream)?;
+            stream.writable().await?;
+            if let Some(error) = stream.get_ref().take_error()? {
+                return Err(error);
+            }
+            Ok(readiness::Stream::new(stream))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if policy.is_required() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "kernel IPPROTO_MPTCP sockets are only supported on Linux",
+                ));
+            }
+            self.connect(addr).await
+        }
+    }
+}
+
 #[cfg(unix)]
 impl DialUnix for AsyncIo {
     type UnixConnection = UnixStream;

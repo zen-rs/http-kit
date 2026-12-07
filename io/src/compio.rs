@@ -130,6 +130,8 @@ pub struct Compio<R = Shared> {
     zero_copy: ZeroCopySend,
     file_table: FileTable,
     fixed_buffers: FixedBuffers,
+    #[cfg(feature = "mptcp")]
+    mptcp: crate::MptcpPolicy,
     #[cfg_attr(
         not(target_os = "linux"),
         expect(
@@ -216,6 +218,8 @@ impl Default for Compio {
             zero_copy: ZeroCopySend::default(),
             file_table: FileTable::default(),
             fixed_buffers: FixedBuffers::default(),
+            #[cfg(feature = "mptcp")]
+            mptcp: crate::MptcpPolicy::Disabled,
             scope: Shared,
         }
     }
@@ -254,6 +258,8 @@ impl Compio {
             zero_copy: self.zero_copy.clone(),
             file_table: self.file_table.clone(),
             fixed_buffers: self.fixed_buffers.clone(),
+            #[cfg(feature = "mptcp")]
+            mptcp: self.mptcp,
             scope,
         })
     }
@@ -288,6 +294,8 @@ impl Compio<Ring> {
             zero_copy: self.zero_copy.clone(),
             file_table: self.file_table.clone(),
             fixed_buffers: self.fixed_buffers.clone(),
+            #[cfg(feature = "mptcp")]
+            mptcp: self.mptcp,
             scope: Shared,
         }
     }
@@ -347,6 +355,21 @@ impl<R: Scope> Compio<R> {
     #[must_use]
     pub const fn file_table(&self) -> &FileTable {
         &self.file_table
+    }
+
+    /// This implementation with its TCP dials and listeners honoring `mptcp`
+    /// (`IPPROTO_MPTCP` on Linux).
+    #[cfg(feature = "mptcp")]
+    #[must_use]
+    pub fn with_mptcp(self, mptcp: crate::MptcpPolicy) -> Self {
+        Self { mptcp, ..self }
+    }
+
+    /// The Multipath TCP policy applied to TCP dials and listeners.
+    #[cfg(feature = "mptcp")]
+    #[must_use]
+    pub const fn mptcp(&self) -> crate::MptcpPolicy {
+        self.mptcp
     }
 
     /// Adopts a connected compio stream: one a runtime of this thread
@@ -582,8 +605,52 @@ impl<R: Scope> Dial for Compio<R> {
     type Connection = TcpStream;
 
     async fn connect(&self, addr: SocketAddr) -> io::Result<TcpStream> {
-        let stream = net::TcpStream::connect(addr).await?;
-        Ok(self.tcp_stream(stream))
+        #[cfg(feature = "mptcp")]
+        {
+            crate::DialMptcp::connect_mptcp(self, addr, self.mptcp).await
+        }
+        #[cfg(not(feature = "mptcp"))]
+        {
+            let stream = net::TcpStream::connect(addr).await?;
+            Ok(self.tcp_stream(stream))
+        }
+    }
+}
+
+#[cfg(feature = "mptcp")]
+impl<R: Scope> crate::DialMptcp for Compio<R> {
+    async fn connect_mptcp(
+        &self,
+        addr: SocketAddr,
+        policy: crate::MptcpPolicy,
+    ) -> io::Result<TcpStream> {
+        if !policy.is_enabled() {
+            let stream = net::TcpStream::connect(addr).await?;
+            return Ok(self.tcp_stream(stream));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let created =
+                zenpath::mptcp::linux::create_socket(socket2::Domain::for_address(addr), policy)?;
+            // `TcpSocket::from_std_stream` restores `O_NONBLOCK` on polling
+            // runtimes and keeps blocking sockets on io_uring, matching
+            // `compio::net::TcpStream::connect`.
+            created.socket.set_nonblocking(false)?;
+            let socket = net::TcpSocket::from_std_stream(created.socket.into())?;
+            let stream = socket.connect(addr).await?;
+            Ok(self.tcp_stream(stream))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if policy.is_required() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "kernel IPPROTO_MPTCP sockets are only supported on Linux",
+                ));
+            }
+            let stream = net::TcpStream::connect(addr).await?;
+            Ok(self.tcp_stream(stream))
+        }
     }
 }
 
@@ -601,6 +668,21 @@ impl<R: Scope> Listen for Compio<R> {
     type Listener = TcpListener<R>;
 
     fn bind_tcp(&self, addr: SocketAddr) -> io::Result<TcpListener<R>> {
+        #[cfg(feature = "mptcp")]
+        if self.mptcp.is_enabled() {
+            #[cfg(target_os = "linux")]
+            {
+                let bound = zenpath::mptcp::linux::bind_listener(addr, 128, false, self.mptcp)?;
+                return self.tcp_listener(bound.listener);
+            }
+            #[cfg(not(target_os = "linux"))]
+            if self.mptcp.is_required() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "kernel IPPROTO_MPTCP listeners are only supported on Linux",
+                ));
+            }
+        }
         self.tcp_listener(std::net::TcpListener::bind(addr)?)
     }
 }
