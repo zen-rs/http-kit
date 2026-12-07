@@ -83,6 +83,7 @@ json = ["dep:serde", "dep:serde_json"]
 form = ["dep:serde", "dep:serde_urlencoded"]
 fs = ["std", "dep:blocking", "dep:mime_guess"]
 ws = []
+wt = []
 ## `BodyFrame::Pipe`: body bytes still in the kernel, on Linux and Android (needs Rust 1.95, the I/O crate's).
 pipe = ["std", "dep:http-kit-io"]
 cookie = ["dep:cookie"]

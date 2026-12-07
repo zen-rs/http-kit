@@ -91,6 +91,7 @@ const TLS13_AES_128: Params = Params {
     version: &rustls::version::TLS13,
 };
 
+#[allow(deprecated)] // rustls 0.23.48 deprecated ring::default_provider in favor of aws-lc-rs
 fn provider(params: Params) -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
         cipher_suites: vec![params.suite],
