@@ -33,7 +33,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 http-kit = { version = "0.8.3", path = "..", default-features = false, features = ["std", "fs"] }
 http-kit-io = { version = "0.7.0", path = "../io", features = ["tokio", "compio"] }
 http-kit-tls = { version = "0.4.3", path = "../tls", features = ["kernel"] }
-compio = { git = "https://github.com/lexoliu/compio", branch = "skyzen-0.20", default-features = false, features = ["runtime"] }
+compio = { version = "0.20.0-beta.2", default-features = false, features = ["runtime"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "io-util", "time"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }

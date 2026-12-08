@@ -29,16 +29,10 @@
 //! listener bound on a [`Shared`] [`Compio`] registers one lazily on its first
 //! accept and shares it across its accepted connections, and a standalone
 //! dialed or adopted stream on a [`Shared`] [`Compio`] registers one lazily on
-//! its first read. By default it asks
-//! the kernel to consume buffers incrementally (`IOU_PBUF_RING_INC`). On Linux
-//! 6.12 and later a completion then fills only as much of a buffer as it
-//! received and marks the buffer `IORING_CQE_F_BUF_MORE` while it keeps it;
-//! the next completion, of this connection or another sharing the ring,
-//! continues in it, so small reads share a buffer instead of taking one each.
-//! A buffer goes back to the ring once the kernel has finished with it and
-//! every read lent out of it is released. An earlier kernel rejects the flag
-//! when the ring registers, and the ring is then registered without it:
-//! buffers are consumed whole, one per completion.
+//! its first read. Buffers are currently consumed whole, one per completion,
+//! and go back to the ring once the lent read is released; incremental buffer
+//! consumption (`IOU_PBUF_RING_INC`, Linux 6.12) is temporarily disabled until
+//! upstream `compio` exposes `Extra::buffer_more` (`zen-rs/http-kit#196`).
 //!
 //! On Linux over io_uring a TCP stream's
 //! [`write_all_owned`](crate::Write::write_all_owned) of at least
@@ -277,6 +271,9 @@ impl Compio<Ring> {
     /// Whether the ring's provided receive buffer ring consumes buffers
     /// incrementally (`IOU_PBUF_RING_INC`), or `None` when no receive ring was
     /// registered (a runtime on polling, or a kernel before Linux 5.19).
+    ///
+    /// Currently always `Some(false)` when a ring is registered until upstream
+    /// `compio` exposes `Extra::buffer_more` (`zen-rs/http-kit#196`).
     #[cfg(target_os = "linux")]
     #[must_use]
     pub fn is_recv_ring_incremental(&self) -> Option<bool> {
@@ -563,6 +560,10 @@ impl RecvRing {
     /// Whether to request incremental buffer consumption
     /// (`IOU_PBUF_RING_INC`, Linux 6.12 and later). Kernels before 6.12 fall
     /// back to whole-buffer consumption automatically.
+    ///
+    /// Currently ignored at registration time until upstream `compio` exposes
+    /// `Extra::buffer_more` (`zen-rs/http-kit#196`), so rings always register
+    /// for whole-buffer consumption.
     #[must_use]
     pub const fn with_incremental(mut self, incremental: bool) -> Self {
         self.incremental = incremental;

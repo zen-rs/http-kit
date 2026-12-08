@@ -1,14 +1,13 @@
-//! A ring's provided buffer ring (`IORING_REGISTER_PBUF_RING`), with
-//! incremental buffer consumption (`IOU_PBUF_RING_INC`, Linux 6.12) where the
-//! kernel accepts it.
+//! A ring's provided buffer ring (`IORING_REGISTER_PBUF_RING`).
 //!
 //! All buffers live in one contiguous allocation, indexed by buffer id, and
 //! the ring entries live in a page-aligned anonymous mapping registered under
 //! a buffer group id of its own (starting at `2`, above compio's `1`).
 //!
-//! On an incremental ring, completions from any socket using the group append
-//! into the active buffer sequentially in CQE order. [`RecvMultiRing`]
-//! therefore slices each completion's `[offset .. offset + len]` window inside
+//! Buffers are currently consumed whole, one per completion; incremental
+//! buffer consumption (`IOU_PBUF_RING_INC`, Linux 6.12) requires
+//! `compio::driver::Extra::buffer_more` (tracked in `zen-rs/http-kit#196`).
+//! [`RecvMultiRing`] slices each completion's buffer inside
 //! [`IourOpCode::push_multishot`] and [`IourOpCode::set_result`], which the
 //! driver calls in CQE order as it drains the completion queue, rather than
 //! when the consumer task later polls its stream.
@@ -35,7 +34,7 @@ use compio_buf::BufResult;
 use io_uring::{
     opcode,
     squeue::Flags,
-    types::{BufRingEntry, Fd, IOU_PBUF_RING_INC},
+    types::{BufRingEntry, Fd},
 };
 use linux_raw_sys::io_uring::{
     IORING_RECVSEND_POLL_FIRST, io_uring_buf_reg, io_uring_register_op, io_uring_sqe,
@@ -66,7 +65,6 @@ struct ProvidedRingInner {
     entries: u16,
     buffer_len: u32,
     bgid: u16,
-    incremental: bool,
     multishot: bool,
     thread: ThreadId,
     ring_fd: RawFd,
@@ -80,11 +78,8 @@ struct RingState {
 }
 
 struct BufferSlot {
-    /// Whether the kernel still holds this buffer in the ring (either untouched
-    /// or, on an incremental ring, partly filled with `IORING_CQE_F_BUF_MORE`).
+    /// Whether the kernel still holds this buffer in the ring.
     in_ring: bool,
-    /// Offset where the next incremental completion into this buffer starts.
-    filled: u32,
     /// Live [`RecvBuf`]s pointing into this buffer.
     refs: u32,
 }
@@ -95,7 +90,7 @@ impl fmt::Debug for ProvidedRing {
             .field("bgid", &self.0.bgid)
             .field("entries", &self.0.entries)
             .field("buffer_len", &self.0.buffer_len)
-            .field("incremental", &self.0.incremental)
+            .field("incremental", &self.is_incremental())
             .finish_non_exhaustive()
     }
 }
@@ -137,7 +132,6 @@ impl ProvidedRing {
         let bufs = (0..entries)
             .map(|_| BufferSlot {
                 in_ring: true,
-                filled: 0,
                 refs: 0,
             })
             .collect::<Vec<_>>()
@@ -173,20 +167,18 @@ impl ProvidedRing {
         let ring_ptr =
             NonNull::new(mapped.cast::<BufRingEntry>()).expect("a mapping is not at address 0");
 
+        // Incremental consumption (`IOU_PBUF_RING_INC`) requires
+        // `compio::driver::Extra::buffer_more` (tracked in
+        // `zen-rs/http-kit#196`); register whole-buffer rings until upstream
+        // `compio` exposes it.
+        let _ = config.incremental();
         let mut bgid = FIRST_BGID;
-        let mut want_inc = config.incremental();
-        let (bgid, incremental) = loop {
-            let flags = if want_inc {
-                IOU_PBUF_RING_INC as u16
-            } else {
-                0
-            };
+        let bgid = loop {
             // SAFETY: `ring_ptr` is page-aligned and valid for `entries`
             // entries until unregistered in `Drop` or when the ring closes.
-            match unsafe {
-                register_pbuf_ring(ring_fd, ring_ptr.as_ptr() as u64, entries, bgid, flags)
-            } {
-                Ok(()) => break (bgid, want_inc),
+            match unsafe { register_pbuf_ring(ring_fd, ring_ptr.as_ptr() as u64, entries, bgid, 0) }
+            {
+                Ok(()) => break bgid,
                 Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
                     let Some(next) = bgid.checked_add(1) else {
                         // SAFETY: registration never succeeded, so nothing holds `ring_ptr`.
@@ -196,12 +188,7 @@ impl ProvidedRing {
                     };
                     bgid = next;
                 }
-                Err(e) if want_inc && e.raw_os_error() == Some(libc::EINVAL) => {
-                    // Kernels before Linux 6.12 reject `IOU_PBUF_RING_INC`
-                    // with `EINVAL`; retry on the same `bgid` without it.
-                    want_inc = false;
-                }
-                Err(e) if !want_inc && e.raw_os_error() == Some(libc::EINVAL) => {
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
                     // Kernels before Linux 5.19 reject `IORING_REGISTER_PBUF_RING`.
                     // SAFETY: registration failed, so nothing holds `ring_ptr`.
                     unsafe { libc::munmap(ring_ptr.as_ptr().cast(), ring_bytes) };
@@ -238,7 +225,7 @@ impl ProvidedRing {
                 .store(entries, Ordering::Release);
         }
 
-        let multishot = incremental || is_kernel_at_least_6_0();
+        let multishot = is_kernel_at_least_6_0();
 
         Ok(Some(Self(Rc::new(ProvidedRingInner {
             ring_ptr,
@@ -248,7 +235,6 @@ impl ProvidedRing {
             entries,
             buffer_len,
             bgid,
-            incremental,
             multishot,
             thread,
             ring_fd,
@@ -261,9 +247,10 @@ impl ProvidedRing {
     }
 
     /// Whether the kernel consumes this ring's buffers incrementally
-    /// (`IOU_PBUF_RING_INC`).
-    pub(super) fn is_incremental(&self) -> bool {
-        self.0.incremental
+    /// (`IOU_PBUF_RING_INC`). Currently always `false` until upstream `compio`
+    /// exposes `Extra::buffer_more` (`zen-rs/http-kit#196`).
+    pub(super) const fn is_incremental(&self) -> bool {
+        false
     }
 
     /// The ring for a stream being made on the current runtime.
@@ -299,9 +286,7 @@ impl ProvidedRing {
                 lent.borrow_mut().push_back(item);
             }
             Ok(_) | Err(_) => {
-                if let Ok(bid) = extra.buffer_id()
-                    && !extra.buffer_more().unwrap_or(false)
-                {
+                if let Ok(bid) = extra.buffer_id() {
                     self.reclaim_empty(bid);
                 }
             }
@@ -310,7 +295,6 @@ impl ProvidedRing {
 
     fn lend(&self, len: usize, extra: &Extra) -> io::Result<RecvBuf> {
         let bid = extra.buffer_id()?;
-        let more = extra.buffer_more()?;
         let buffer_len = self.0.buffer_len;
         let mut state = self.0.state.borrow_mut();
         let Some(slot) = state.bufs.get_mut(bid as usize) else {
@@ -328,29 +312,14 @@ impl ProvidedRing {
             ));
         }
 
-        let (offset, slice_len) = if self.0.incremental {
-            let offset = slot.filled as usize;
-            let avail = (buffer_len as usize).saturating_sub(offset);
-            if len > avail {
-                violated("incremental completion wrote past the end of its ring buffer");
-            }
-            let slice_len = len.min(avail);
-            slot.filled += slice_len as u32;
-            if !more {
-                slot.in_ring = false;
-            }
-            (offset, slice_len)
-        } else {
-            if len > buffer_len as usize {
-                violated("completion wrote past the end of its ring buffer");
-            }
-            let slice_len = len.min(buffer_len as usize);
-            slot.in_ring = false;
-            (0, slice_len)
-        };
+        if len > buffer_len as usize {
+            violated("completion wrote past the end of its ring buffer");
+        }
+        let slice_len = len.min(buffer_len as usize);
+        slot.in_ring = false;
         slot.refs += 1;
 
-        let base_offset = (bid as usize) * (buffer_len as usize) + offset;
+        let base_offset = (bid as usize) * (buffer_len as usize);
         // SAFETY: `base_offset + slice_len <= storage_len`, and `storage_ptr`
         // stays valid for the lifetime of `ProvidedRing`.
         let ptr = unsafe {
@@ -366,8 +335,7 @@ impl ProvidedRing {
     }
 
     /// Reclaims a buffer the kernel retired on an empty or failed completion
-    /// (`len == 0` or `Err`, carrying `IORING_CQE_F_BUFFER` without
-    /// `IORING_CQE_F_BUF_MORE`).
+    /// (`len == 0` or `Err`, carrying `IORING_CQE_F_BUFFER`).
     fn reclaim_empty(&self, bid: u16) {
         let mut state = self.0.state.borrow_mut();
         let Some(slot) = state.bufs.get_mut(bid as usize) else {
@@ -395,7 +363,6 @@ impl ProvidedRing {
 impl ProvidedRingInner {
     fn recycle(&self, state: &mut RingState, bid: u16) {
         let slot = &mut state.bufs[bid as usize];
-        slot.filled = 0;
         slot.in_ring = true;
 
         let idx = (state.tail % self.entries) as usize;
@@ -445,10 +412,9 @@ impl Drop for ProvidedRingInner {
 }
 
 /// Bytes a multishot receive put in a buffer of the receive ring, lent to
-/// the reader by [`ReadOwned`](crate::ReadOwned). Dropping it releases them,
-/// handing the buffer back to the ring unless the kernel still fills it or
-/// other bytes lent out of it are held, so a reader holds it only as long as
-/// it needs the bytes.
+/// the reader by [`ReadOwned`](crate::ReadOwned). Dropping it releases the
+/// buffer back to the ring, so a reader holds it only as long as it needs the
+/// bytes.
 pub struct RecvBuf {
     ring: ProvidedRing,
     ptr: NonNull<u8>,
