@@ -46,7 +46,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"], op
 
 [dev-dependencies]
 http-kit-io = { version = "0.7.0", path = "../io", features = ["tokio", "compio"] }
-compio = { git = "https://github.com/lexoliu/compio", branch = "skyzen-0.20", default-features = false, features = ["runtime"] }
+compio = { version = "0.20.0-beta.2", default-features = false, features = ["runtime"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
 
 [[test]]

@@ -24,15 +24,15 @@ mptcp = ["dep:zenpath"]
 
 [dependencies]
 bytes = { version = "1.12.1", default-features = false }
-compio-buf = { git = "https://github.com/lexoliu/compio", branch = "skyzen-0.20", default-features = false, features = ["bytes"] }
+compio-buf = { version = "0.9.0-beta.2", default-features = false, features = ["bytes"] }
 futures-core = { version = "0.3.34", default-features = false }
 futures-io = { version = "0.3.34", default-features = false, features = ["std"] }
 
-compio = { git = "https://github.com/lexoliu/compio", branch = "skyzen-0.20", default-features = false, features = ["runtime", "net", "time", "io-uring", "polling"], optional = true }
+compio = { version = "0.20.0-beta.2", default-features = false, features = ["runtime", "net", "time", "io-uring", "polling"], optional = true }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "time"], optional = true }
 async-io = { version = "2.6.0", default-features = false, optional = true }
 socket2 = { version = "0.6.5", default-features = false, optional = true }
-zenpath = { git = "https://github.com/zen-rs/zenpath", branch = "main", default-features = false, optional = true }
+zenpath = { version = "0.1.0", default-features = false, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 futures-lite = { version = "2.6.1", default-features = false }
