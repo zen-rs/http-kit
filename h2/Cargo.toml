@@ -32,7 +32,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 [dev-dependencies]
 http-kit = { version = "0.8.3", path = "..", default-features = false, features = ["std", "fs"] }
 http-kit-io = { version = "0.7.0", path = "../io", features = ["tokio", "compio"] }
-http-kit-tls = { version = "0.4.3", path = "../tls", features = ["kernel"] }
+http-kit-tls = { path = "../tls", features = ["kernel"] }
 compio = { version = "0.20.0-beta.2", default-features = false, features = ["runtime"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "io-util", "time"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
