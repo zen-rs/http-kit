@@ -31,9 +31,9 @@ zeroize = { version = "1.9.1", default-features = false, optional = true }
 libc = { version = "0.2.191", default-features = false, optional = true }
 
 [dev-dependencies]
-http-kit = { version = "0.8.3", path = "..", default-features = false, features = ["std", "fs"] }
+http-kit = { path = "..", default-features = false, features = ["std", "fs"] }
 http-kit-io = { version = "0.7.0", path = "../io", features = ["compio", "tokio"] }
-http-kit-h1 = { version = "0.6.3", path = "../h1", features = ["fs"] }
+http-kit-h1 = { path = "../h1", features = ["fs"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
 http = { version = "1.5.0", default-features = false, features = ["std"] }
