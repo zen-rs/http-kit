@@ -45,7 +45,7 @@ thiserror = { version = "2.0.17", default-features = false }
 tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
-http-kit-io = { version = "0.7.0", path = "../io", features = ["tokio", "compio"] }
+http-kit-io = { path = "../io", features = ["tokio", "compio"] }
 compio = { version = "0.20.0-beta.2", default-features = false, features = ["runtime"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
 

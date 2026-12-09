@@ -9,35 +9,41 @@ changelog_update = true
 # directory, `<dir>/v<version>`, and never marked as the latest release.
 [[package]]
 name = "http-kit"
+version_group = "http-kit"
 git_tag_name = "v{{ version }}"
 git_release_name = "v{{ version }}"
 
 [[package]]
 name = "http-kit-io"
+version_group = "http-kit"
 git_tag_name = "io/v{{ version }}"
 git_release_name = "io/v{{ version }}"
 git_release_latest = false
 
 [[package]]
 name = "http-kit-h1"
+version_group = "http-kit"
 git_tag_name = "h1/v{{ version }}"
 git_release_name = "h1/v{{ version }}"
 git_release_latest = false
 
 [[package]]
 name = "http-kit-h2"
+version_group = "http-kit"
 git_tag_name = "h2/v{{ version }}"
 git_release_name = "h2/v{{ version }}"
 git_release_latest = false
 
 [[package]]
 name = "http-kit-h3"
+version_group = "http-kit"
 git_tag_name = "h3/v{{ version }}"
 git_release_name = "h3/v{{ version }}"
 git_release_latest = false
 
 [[package]]
 name = "http-kit-tls"
+version_group = "http-kit"
 git_tag_name = "tls/v{{ version }}"
 git_release_name = "tls/v{{ version }}"
 git_release_latest = false

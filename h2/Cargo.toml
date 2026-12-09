@@ -30,8 +30,8 @@ thiserror = { version = "2.0.21", default-features = false }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-http-kit = { version = "0.8.3", path = "..", default-features = false, features = ["std", "fs"] }
-http-kit-io = { version = "0.7.0", path = "../io", features = ["tokio", "compio"] }
+http-kit = { path = "..", default-features = false, features = ["std", "fs"] }
+http-kit-io = { path = "../io", features = ["tokio", "compio"] }
 http-kit-tls = { path = "../tls", features = ["kernel"] }
 compio = { version = "0.20.0-beta.2", default-features = false, features = ["runtime"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "io-util", "time"] }
