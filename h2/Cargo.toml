@@ -1,6 +1,6 @@
 [package]
 name = "http-kit-h2"
-version = "0.1.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Lexo Liu <me@lexo.cool>"]
@@ -20,8 +20,8 @@ fs = ["http-kit/fs"]
 pipe = ["http-kit/pipe"]
 
 [dependencies]
-http-kit = { version = "0.8.3", path = "..", default-features = false, features = ["std"] }
-http-kit-io = { version = "0.7.0", path = "../io" }
+http-kit = { version = "0.9.0", path = "..", default-features = false, features = ["std"] }
+http-kit-io = { version = "0.9.0", path = "../io" }
 http = { version = "1.5.0", default-features = false, features = ["std"] }
 bytes = { version = "1.12.1", default-features = false, features = ["std"] }
 async-channel = { version = "2.5.0", default-features = false, features = ["std"] }

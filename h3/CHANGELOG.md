@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/zen-rs/http-kit/compare/h3/v0.6.3...h3/v0.9.0) - 2026-12-09
+
+### Other
+
+- *(release)* [**breaking**] group all workspace crates into version_group "http-kit"
+
 ## [0.6.3](https://github.com/zen-rs/http-kit/compare/h3/v0.6.2...h3/v0.6.3) - 2026-11-22
 
 ### Fixed
